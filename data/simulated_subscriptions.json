@@ -1,0 +1,17 @@
+[
+  {
+    "name": "duty-build",
+    "channels": ["build"],
+    "description": "构建值班程序：只接收 build 频道事件和该订阅的范围交接标记。"
+  },
+  {
+    "name": "duty-deploy",
+    "channels": ["deploy"],
+    "description": "部署值班程序：只接收 deploy 频道事件和该订阅的范围交接标记。"
+  },
+  {
+    "name": "duty-release",
+    "channels": ["release"],
+    "description": "发布值班程序：只接收 release 频道事件和该订阅的范围交接标记。"
+  }
+]

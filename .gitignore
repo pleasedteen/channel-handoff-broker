@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Local SQLite runtime files created by manual runs
+data/*.db
+data/*.db-wal
+data/*.db-shm
+*.server.log
+
+# Self-test artifacts if run from project tree
+.selftest-runtime/
