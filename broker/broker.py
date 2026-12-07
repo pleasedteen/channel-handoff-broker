@@ -38,6 +38,11 @@ def new_id(prefix: str) -> str:
     return f"{prefix}_{secrets.token_hex(8)}"
 
 
+def epoch_ms() -> int:
+    """Wall-clock epoch milliseconds, comparable across broker processes."""
+    return time.time_ns() // 1_000_000
+
+
 class Broker:
     """SQLite-backed broker with append-only commit ordering."""
 
@@ -136,7 +141,9 @@ class Broker:
     @staticmethod
     def subscription_dict(row: sqlite3.Row) -> dict[str, Any]:
         scope = parse_scope_json(row["current_scope_json"])
-        return {
+        lease_enabled = bool(row["lease_enabled"]) if "lease_enabled" in row.keys() else False
+        expires_ms = int(row["lease_expires_ms"]) if "lease_expires_ms" in row.keys() else 0
+        result = {
             "subscription_id": row["id"],
             "id": row["id"],
             "name": row["name"],
@@ -150,7 +157,18 @@ class Broker:
             "status": row["status"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
+            "lease_enabled": lease_enabled,
         }
+        if lease_enabled:
+            result.update(
+                {
+                    "lease_generation": int(row["lease_generation"]),
+                    "lease_holder": row["lease_holder"],
+                    "lease_expires_ms": expires_ms,
+                    "lease_active": expires_ms > epoch_ms() and row["lease_holder"] is not None,
+                }
+            )
+        return result
 
     def resolve_subscription_id(self, key: str) -> str:
         """Resolve either a generated subscription id or a stable duty name."""
@@ -246,6 +264,8 @@ class Broker:
         name: str | None = None,
         scope: Any = None,
         subscription_id: str | None = None,
+        *,
+        lease_enabled: bool = False,
     ) -> dict[str, Any]:
         try:
             normalized = normalize_scope(scope)
@@ -295,6 +315,7 @@ class Broker:
                     revision=1,
                     created_seq=seq,
                     created_at=now,
+                    lease_enabled=lease_enabled,
                     meter=meter,
                 )
                 self.store.insert_scope_marker(
@@ -424,6 +445,246 @@ class Broker:
             }
         )
         return result
+
+    # --------------------------------------------------------------- leases
+
+    def _lease_row(self, conn: sqlite3.Connection, sub_id: str) -> sqlite3.Row:
+        row = conn.execute(
+            "SELECT * FROM subscriptions WHERE id = ?", (sub_id,)
+        ).fetchone()
+        if row is None:
+            raise NotFoundError(
+                f"subscription {sub_id!r} not found", code="subscription_not_found"
+            )
+        if not bool(row["lease_enabled"]):
+            raise ConflictError(
+                "subscription does not use primary/standby lease mode",
+                code="lease_not_enabled",
+            )
+        return row
+
+    @staticmethod
+    def _lease_fields(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "generation": int(row["lease_generation"]),
+            "token": row["lease_token"],
+            "holder": row["lease_holder"],
+            "expires_ms": int(row["lease_expires_ms"]),
+        }
+
+    def acquire_lease(
+        self,
+        sub_id: str,
+        *,
+        holder: str | None = None,
+        lease_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Become the current worker, or renew a lease already held by this holder.
+
+        A live lease may only be renewed by its holder.  When the current
+        holder is unreachable and its eligibility deadline has passed, any
+        candidate may claim it and becomes the new primary.  Every handover
+        mints a fresh random ``lease_token`` and bumps ``lease_generation``,
+        so a request from the previous owner -- even one carrying a valid
+        ``delivery_id`` -- can never claim or advance the cursor again.
+        """
+        sub_id = self.resolve_subscription_id(sub_id)
+        if holder is not None and not str(holder).strip():
+            raise BrokerError("holder must be a non-empty string", code="invalid_holder")
+        name = str(holder).strip() if holder is not None else f"worker-{secrets.token_hex(4)}"
+        if lease_ms is None:
+            lease_ms = 3000
+        try:
+            lease_ms = int(lease_ms)
+        except (TypeError, ValueError) as exc:
+            raise BrokerError("lease_ms must be a number", code="invalid_lease") from exc
+        if lease_ms < 100 or lease_ms > 600_000:
+            raise BrokerError(
+                "lease_ms must be between 100 and 600000", code="invalid_lease"
+            )
+
+        now_ms = epoch_ms()
+        now_iso = utc_now_iso()
+        meter = WriteMeter()
+
+        with self.write_transaction() as conn:
+            row = self._lease_row(conn, sub_id)
+            lease = self._lease_fields(row)
+            live = lease["token"] is not None and lease["expires_ms"] > now_ms
+            renewing = live and lease["holder"] == name
+
+            if live and not renewing:
+                raise ConflictError(
+                    "another worker holds the active lease",
+                    code="lease_not_available",
+                    details={
+                        "lease_holder": lease["holder"],
+                        "lease_expires_ms": lease["expires_ms"],
+                    },
+                )
+
+            if renewing:
+                # Same incumbent: keep the tenure token and generation stable
+                # so in-flight next/ack requests remain valid across renewals.
+                token = lease["token"]
+                generation = lease["generation"]
+            else:
+                # A new tenure (first claim or takeover after expiry) gets a
+                # fresh token and generation; every request from the previous
+                # holder is thereby stale.
+                token = new_id("lea")
+                generation = lease["generation"] + 1
+            expires_ms = now_ms + lease_ms
+            self.store.update_lease(
+                conn,
+                sub_id=sub_id,
+                generation=generation,
+                token=token,
+                holder=name,
+                expires_ms=expires_ms,
+                updated_at=now_iso,
+                meter=meter,
+            )
+            self.store.insert_commit_log(
+                conn,
+                seq=self.store.next_commit_seq(conn, meter),
+                kind="lease_renewed" if renewing else "lease_acquired",
+                ref=sub_id,
+                created_at=now_iso,
+                detail_json=canonical_scope_json(
+                    {
+                        "holder": name,
+                        "generation": generation,
+                        "expires_ms": expires_ms,
+                        "renewed": renewing,
+                    }
+                ),
+                meter=meter,
+            )
+
+        return {
+            "lease_acquired": not renewing,
+            "subscription_id": sub_id,
+            "holder": name,
+            "lease_token": token,
+            "lease_generation": generation,
+            "lease_expires_ms": expires_ms,
+            "logical_write_bytes": meter.total_bytes,
+            "write_accounting": meter.as_dict(),
+        }
+
+    def lease_status(self, sub_id: str) -> dict[str, Any]:
+        sub_id = self.resolve_subscription_id(sub_id)
+        conn = self.store.read_conn()
+        try:
+            row = self._lease_row(conn, sub_id)
+        finally:
+            conn.close()
+        lease = self._lease_fields(row)
+        now_ms = epoch_ms()
+        return {
+            "subscription_id": sub_id,
+            "lease_enabled": True,
+            "lease_holder": lease["holder"],
+            "lease_generation": lease["generation"],
+            "lease_expires_ms": lease["expires_ms"],
+            "lease_active": lease["token"] is not None and lease["expires_ms"] > now_ms,
+            "remaining_ms": max(0, lease["expires_ms"] - now_ms)
+            if lease["token"] is not None
+            else 0,
+        }
+
+    def release_lease(
+        self,
+        sub_id: str,
+        *,
+        lease_token: str,
+        lease_generation: int,
+    ) -> dict[str, Any]:
+        sub_id = self.resolve_subscription_id(sub_id)
+        now_iso = utc_now_iso()
+        meter = WriteMeter()
+        with self.write_transaction() as conn:
+            row = self._lease_row(conn, sub_id)
+            lease = self._lease_fields(row)
+            if (
+                lease["token"] is None
+                or lease["token"] != str(lease_token)
+                or lease["generation"] != int(lease_generation)
+            ):
+                raise ConflictError(
+                    "lease token/generation is no longer current",
+                    code="stale_lease",
+                    details={
+                        "lease_generation": lease["generation"],
+                        "current_holder": lease["holder"],
+                    },
+                )
+            self.store.clear_lease(conn, sub_id=sub_id, updated_at=now_iso, meter=meter)
+            self.store.insert_commit_log(
+                conn,
+                seq=self.store.next_commit_seq(conn, meter),
+                kind="lease_released",
+                ref=sub_id,
+                created_at=now_iso,
+                detail_json=canonical_scope_json(
+                    {"generation": lease["generation"], "holder": lease["holder"]}
+                ),
+                meter=meter,
+            )
+        return {
+            "lease_released": True,
+            "subscription_id": sub_id,
+            "lease_generation": lease["generation"],
+            "logical_write_bytes": meter.total_bytes,
+            "write_accounting": meter.as_dict(),
+        }
+
+    def _assert_lease_owner(
+        self,
+        row: sqlite3.Row,
+        lease_token: str | None,
+        lease_generation: int | None,
+    ) -> int:
+        """Validate a write request against the current live lease.
+
+        Returns the current generation on success.  A late request carrying an
+        old token or generation is rejected even if it reuses a valid
+        ``delivery_id`` -- cursor movement is impossible without the current
+        lease.
+        """
+        lease = self._lease_fields(row)
+        if lease_token is None or lease_generation is None:
+            raise ConflictError(
+                "this subscription requires the current lease token and generation",
+                code="lease_required",
+                details={"lease_generation": lease["generation"]},
+            )
+        if lease["token"] != str(lease_token):
+            raise ConflictError(
+                "lease token is stale; another worker has taken over",
+                code="stale_lease",
+                details={
+                    "lease_generation": lease["generation"],
+                    "current_holder": lease["holder"],
+                },
+            )
+        if int(lease_generation) != lease["generation"]:
+            raise ConflictError(
+                "lease generation is stale; another worker has taken over",
+                code="stale_lease",
+                details={
+                    "lease_generation": lease["generation"],
+                    "current_holder": lease["holder"],
+                },
+            )
+        if lease["expires_ms"] <= epoch_ms():
+            raise ConflictError(
+                "lease eligibility has expired; renew before acking",
+                code="lease_expired",
+                details={"lease_expires_ms": lease["expires_ms"]},
+            )
+        return lease["generation"]
 
     # --------------------------------------------------------------- publish
 
@@ -615,7 +876,12 @@ class Broker:
         return items
 
     def next_delivery(
-        self, sub_id: str, wait_seconds: float = 0.0
+        self,
+        sub_id: str,
+        wait_seconds: float = 0.0,
+        *,
+        lease_token: str | None = None,
+        lease_generation: int | None = None,
     ) -> dict[str, Any]:
         try:
             wait = float(wait_seconds or 0.0)
@@ -638,6 +904,12 @@ class Broker:
                     )
                 items = self._build_stream(conn, row)
                 ack_position = int(row["ack_position"])
+
+                if bool(row["lease_enabled"]):
+                    # A long poll must not keep a stale worker waiting: fail
+                    # fast so the caller can re-acquire or back off.
+                    self._assert_lease_owner(row, lease_token, lease_generation)
+
                 if ack_position < len(items):
                     delivery = dict(items[ack_position])
                     return {
@@ -659,7 +931,14 @@ class Broker:
                 return empty
             time.sleep(0.03)
 
-    def acknowledge(self, sub_id: str, delivery_id: str) -> dict[str, Any]:
+    def acknowledge(
+        self,
+        sub_id: str,
+        delivery_id: str,
+        *,
+        lease_token: str | None = None,
+        lease_generation: int | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(delivery_id, str) or not delivery_id.strip():
             raise BrokerError("delivery_id is required", code="invalid_delivery_id")
         delivery_id = delivery_id.strip()
@@ -675,6 +954,11 @@ class Broker:
                     f"subscription {sub_id!r} not found",
                     code="subscription_not_found",
                 )
+
+            if bool(row["lease_enabled"]):
+                generation = self._assert_lease_owner(row, lease_token, lease_generation)
+            else:
+                generation = int(row["lease_generation"])
 
             ack_position = int(row["ack_position"])
             items = self._build_stream(conn, row)
@@ -704,6 +988,7 @@ class Broker:
                     item_ref=current["item_ref"],
                     item_seq=int(current["seq"]),
                     acked_at=acked_at,
+                    lease_generation=generation,
                 )
                 self._bump_stat("acknowledgements")
                 return {

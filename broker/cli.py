@@ -134,6 +134,9 @@ def cmd_worker(args: argparse.Namespace) -> int:
         scope=scope,
         poll_wait_seconds=args.poll_wait,
         max_items=args.max_items,
+        lease_enabled=args.lease,
+        lease_ms=args.lease_ms,
+        holder=args.holder,
     )
     worker.run_forever(reconnect_delay=args.reconnect_delay)
     return 0
@@ -196,6 +199,22 @@ def build_parser() -> argparse.ArgumentParser:
     worker_parser.add_argument("--max-items", type=int, default=None, help="exit after N items")
     worker_parser.add_argument("--reconnect-delay", type=float, default=0.5)
     worker_parser.add_argument("--timeout", type=float, default=30.0)
+    worker_parser.add_argument(
+        "--lease",
+        action="store_true",
+        help="run in primary/standby lease mode (only the current worker may claim/ack)",
+    )
+    worker_parser.add_argument(
+        "--lease-ms",
+        type=int,
+        default=3000,
+        help="lease eligibility duration in milliseconds (renewed automatically)",
+    )
+    worker_parser.add_argument(
+        "--holder",
+        default=None,
+        help="stable holder identity for lease mode (defaults to --name)",
+    )
     worker_parser.set_defaults(func=cmd_worker)
 
     cleanup_parser = subparsers.add_parser("cleanup", help="delete unreferenced event bodies")

@@ -76,6 +76,7 @@ class BrokerClient:
         scope: Any = None,
         *,
         subscription_id: str | None = None,
+        lease_enabled: bool = False,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {}
         if name is not None:
@@ -84,6 +85,8 @@ class BrokerClient:
             body["scope"] = scope
         if subscription_id is not None:
             body["subscription_id"] = subscription_id
+        if lease_enabled:
+            body["lease_enabled"] = True
         return self._request("POST", "/v1/subscriptions", body)
 
     def get_subscription(self, subscription_id: str) -> dict[str, Any]:
@@ -97,12 +100,14 @@ class BrokerClient:
     def list_subscriptions(self) -> list[dict[str, Any]]:
         return self._request("GET", "/v1/subscriptions")["subscriptions"]
 
-    def ensure_subscription(self, name: str, scope: Any = None) -> dict[str, Any]:
+    def ensure_subscription(
+        self, name: str, scope: Any = None, *, lease_enabled: bool = False
+    ) -> dict[str, Any]:
         try:
             return self.get_subscription_by_name(name)
         except BrokerClientError as exc:
             if exc.status == 404:
-                return self.create_subscription(name=name, scope=scope)
+                return self.create_subscription(name=name, scope=scope, lease_enabled=lease_enabled)
             raise
 
     def change_scope(self, subscription_id: str, scope: Any, reason: str = "scope_changed") -> dict[str, Any]:
@@ -136,18 +141,78 @@ class BrokerClient:
         return self._request("POST", "/v1/publish", payload)
 
     # Delivery / acknowledgement
-    def next_delivery(self, subscription_id: str, wait_seconds: float = 0.0) -> dict[str, Any]:
+    def next_delivery(
+        self,
+        subscription_id: str,
+        wait_seconds: float = 0.0,
+        *,
+        lease_token: str | None = None,
+        lease_generation: int | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"wait_seconds": wait_seconds}
+        if lease_token is not None:
+            body["lease_token"] = lease_token
+            body["lease_generation"] = lease_generation
         return self._request(
             "POST",
             f"/v1/subscriptions/{urllib.parse.quote(subscription_id, safe='')}/next",
-            {"wait_seconds": wait_seconds},
+            body,
         )
 
-    def ack(self, subscription_id: str, delivery_id: str) -> dict[str, Any]:
+    def ack(
+        self,
+        subscription_id: str,
+        delivery_id: str,
+        *,
+        lease_token: str | None = None,
+        lease_generation: int | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"delivery_id": delivery_id}
+        if lease_token is not None:
+            body["lease_token"] = lease_token
+            body["lease_generation"] = lease_generation
         return self._request(
             "POST",
             f"/v1/subscriptions/{urllib.parse.quote(subscription_id, safe='')}/ack",
-            {"delivery_id": delivery_id},
+            body,
+        )
+
+    # Lease (primary/standby mode)
+    def acquire_lease(
+        self,
+        subscription_id: str,
+        *,
+        holder: str | None = None,
+        lease_ms: int | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if holder is not None:
+            body["holder"] = holder
+        if lease_ms is not None:
+            body["lease_ms"] = lease_ms
+        return self._request(
+            "POST",
+            f"/v1/subscriptions/{urllib.parse.quote(subscription_id, safe='')}/lease",
+            body,
+        )
+
+    def lease_status(self, subscription_id: str) -> dict[str, Any]:
+        return self._request(
+            "GET",
+            f"/v1/subscriptions/{urllib.parse.quote(subscription_id, safe='')}/lease",
+        )
+
+    def release_lease(
+        self,
+        subscription_id: str,
+        *,
+        lease_token: str,
+        lease_generation: int,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/v1/subscriptions/{urllib.parse.quote(subscription_id, safe='')}/lease-release",
+            {"lease_token": lease_token, "lease_generation": lease_generation},
         )
 
     # Cleanup

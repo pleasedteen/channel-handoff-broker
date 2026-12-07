@@ -123,6 +123,14 @@ curl -sS -X POST http://127.0.0.1:18080/v1/subscriptions \
   -d '{"name":"duty-build","scope":{"channels":["build"]}}'
 ```
 
+主备模式增加 `"lease_enabled": true`：
+
+```bash
+curl -sS -X POST http://127.0.0.1:18080/v1/subscriptions \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"duty-build","scope":{"channels":["build"]},"lease_enabled":true}'
+```
+
 响应包含：
 
 - `subscription_id` / `id`：生成的稳定 ID；
@@ -131,7 +139,10 @@ curl -sS -X POST http://127.0.0.1:18080/v1/subscriptions \
 - `created_seq`：创建事务的全局提交序号；
 - `marker_id`：创建交接标记 ID；
 - `ack_position`：已连续确认的流项数量，初始为 `0`；
+- `lease_enabled`：是否启用主备租约模式；
 - `commit_seq`、`logical_write_bytes`。
+
+`lease_enabled` 在创建时确定，之后不再改变。其余订阅接口在两种模式下一致。
 
 创建标记是该订阅交付流的第 1 项。新订阅只接收 `created_seq` 之后提交且符合
 当时范围的事件。
@@ -250,6 +261,92 @@ curl -sS -X POST http://127.0.0.1:18080/v1/subscriptions/sub_.../ack \
 订阅者重连、worker 重启或代理重启后，`ack_position` 从 SQLite 恢复；下一次
 `/next` 仍返回首个未确认项。
 
+## 5b. 主备租约模式（可选）
+
+订阅创建时传 `lease_enabled: true` 后，同一订阅同一时刻只允许一个“现任”worker
+领取与确认。其它 worker 作为备机运行，不领取、不确认。未开启该模式的订阅完全
+沿用上面的原行为。
+
+### `POST /v1/subscriptions/{id}/lease`
+
+现任领取或续期（心跳）：
+
+```json
+{"holder": "worker-a", "lease_ms": 3000}
+```
+
+- 首次领取或资格到期后的接班：分配新的 `lease_token`，`lease_generation + 1`，
+  返回 `lease_acquired: true`；
+- 现任在资格未到期时续期：保持同一 `lease_token`/`lease_generation`，只延长
+  `lease_expires_ms`，返回 `lease_acquired: false`。因此单项处理再久，只要持续
+  续期，备机就不会接班；
+- 资格仍有效时由其他 holder 尝试领取，返回 `409 lease_not_available`；
+- 现任失联且 `lease_expires_ms` 已过后，任意候选取代成功，成为新的现任。
+
+响应示例：
+
+```json
+{
+  "lease_acquired": true,
+  "subscription_id": "sub_...",
+  "holder": "worker-a",
+  "lease_token": "lea_...",
+  "lease_generation": 3,
+  "lease_expires_ms": 1790000000000
+}
+```
+
+`GET /v1/subscriptions/{id}/lease` 返回当前租约状态：
+
+```json
+{
+  "subscription_id": "sub_...",
+  "lease_enabled": true,
+  "lease_holder": "worker-a",
+  "lease_generation": 3,
+  "lease_expires_ms": 1790000000000,
+  "lease_active": true,
+  "remaining_ms": 2810
+}
+```
+
+### `POST /v1/subscriptions/{id}/lease-release`
+
+现任主动交还（可选）：
+
+```json
+{"lease_token": "lea_...", "lease_generation": 3}
+```
+
+交还后租约变为无主，任意备机可立即领取。旧令牌返回 `409 stale_lease`。
+
+### 租约模式下的 `/next` 与 `/ack`
+
+请求体除原有字段外，必须带上当前租约：
+
+```json
+{"wait_seconds": 1.0, "lease_token": "lea_...", "lease_generation": 3}
+```
+
+```json
+{"delivery_id": "dlv:sub_...:4", "lease_token": "lea_...", "lease_generation": 3}
+```
+
+规则：
+
+- 没有当前租约/代际：`409 lease_required`，不会领取或推进游标；
+- 令牌或代际不是当前任期（旧现任的迟到请求），即使请求里的 `delivery_id` 恰好
+  是当前未确认项：`409 stale_lease`，游标不动；
+- 任期正确但资格已到期：`409 lease_expired`，需先续期；
+- 任期正确：照常领取/确认，确认记录写入当次 `lease_generation`。
+
+备机接班后，从数据库中的首个未确认项 `ack_position` 继续，因此积压事件和范围
+交接标记按原 `commit_seq` 顺序处理，不跳过、不重排。代理重启前后租约状态、
+代际与游标都持久化在 SQLite，迟到请求仍被拒绝。`lease_generation` 持久化在
+`ack_log` 中，便于审计哪一任期确认了哪一项。
+
+未开启主备的订阅：带不带租约参数都会被忽略，行为与第 5 节完全相同。
+
 ## 6. 本地正文清理
 
 ### `POST /v1/admin/cleanup`
@@ -311,4 +408,6 @@ python3 -m broker.cli cleanup --batch-size 100
 ```
 
 常见状态：`400 invalid_*`、`404 not_found`、`409 conflict / event_exists /
-subscription_exists / ack_not_current`、`413 payload_too_large`、`500 internal_error`。
+subscription_exists / ack_not_current / lease_not_available / lease_required /
+stale_lease / lease_expired / lease_not_enabled`、`413 payload_too_large`、
+`500 internal_error`。

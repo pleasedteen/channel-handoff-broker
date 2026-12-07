@@ -78,6 +78,12 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
             }
         return {}
 
+    @staticmethod
+    def _int_or_none(value: Any) -> int | None:
+        if value is None or value == "":
+            return None
+        return int(value)
+
     # -------------------------------------------------------------- GET
 
     def do_GET(self) -> None:  # noqa: N802
@@ -129,7 +135,20 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
             # /v1/subscriptions/<id>/next?wait_seconds=...
             if len(parts) == 4 and parts[0] == "v1" and parts[1] == "subscriptions" and parts[3] == "next":
                 wait = float(query.get("wait_seconds", "0"))
-                self._send_json(200, self.broker.next_delivery(parts[2], wait_seconds=wait))
+                self._send_json(
+                    200,
+                    self.broker.next_delivery(
+                        parts[2],
+                        wait_seconds=wait,
+                        lease_token=query.get("lease_token"),
+                        lease_generation=self._int_or_none(query.get("lease_generation")),
+                    ),
+                )
+                return
+
+            # /v1/subscriptions/<id>/lease
+            if len(parts) == 4 and parts[0] == "v1" and parts[1] == "subscriptions" and parts[3] == "lease":
+                self._send_json(200, self.broker.lease_status(parts[2]))
                 return
 
             self._send_json(404, {"error": {"code": "not_found", "message": f"unknown path {path!r}"}})
@@ -171,6 +190,7 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
                     name=data.get("name"),
                     scope=self._scope_from_request(data),
                     subscription_id=data.get("subscription_id") or data.get("id"),
+                    lease_enabled=bool(data.get("lease_enabled", False)),
                 )
                 self._send_json(201, result)
                 return
@@ -202,7 +222,12 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
 
                 if action == "next":
                     result = self.broker.next_delivery(
-                        sub_id, wait_seconds=data.get("wait_seconds", 0.0)
+                        sub_id,
+                        wait_seconds=data.get("wait_seconds", 0.0),
+                        lease_token=data.get("lease_token"),
+                        lease_generation=self._int_or_none(
+                            data.get("lease_generation", data.get("leaseGeneration"))
+                        ),
                     )
                     self._send_json(200, result)
                     return
@@ -214,7 +239,33 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
                             code="subscription_mismatch",
                         )
                     result = self.broker.acknowledge(
-                        sub_id, data.get("delivery_id", data.get("deliveryId", ""))
+                        sub_id,
+                        data.get("delivery_id", data.get("deliveryId", "")),
+                        lease_token=data.get("lease_token"),
+                        lease_generation=self._int_or_none(
+                            data.get("lease_generation", data.get("leaseGeneration"))
+                        ),
+                    )
+                    self._send_json(200, result)
+                    return
+
+                if action == "lease":
+                    result = self.broker.acquire_lease(
+                        sub_id,
+                        holder=data.get("holder"),
+                        lease_ms=data.get("lease_ms", data.get("leaseMs")),
+                    )
+                    self._send_json(200, result)
+                    return
+
+                if action == "lease-release":
+                    result = self.broker.release_lease(
+                        sub_id,
+                        lease_token=data.get("lease_token", ""),
+                        lease_generation=self._int_or_none(
+                            data.get("lease_generation", data.get("leaseGeneration"))
+                        )
+                        or 0,
                     )
                     self._send_json(200, result)
                     return

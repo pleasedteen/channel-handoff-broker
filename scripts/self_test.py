@@ -628,6 +628,278 @@ def run_tests(report: Report, runtime_dir: Path, main_server: ServerProcess, cle
         sorted(publish_fields),
     )
 
+    # ------------------------------------------------------------------ 6
+    report.section("6. 主备租约：续期、失联接班、迟到确认拒绝")
+    lease_client = BrokerClient(main_server.base_url, timeout=20.0)
+    lease_sub = lease_client.create_subscription(
+        name="lease-duty", scope={"channels": ["lease"] }, lease_enabled=True
+    )
+    lease_id = lease_sub["subscription_id"]
+    report.check(
+        lease_sub["lease_enabled"] is True and lease_sub["lease_generation"] == 0,
+        "lease subscription created in primary/standby mode",
+        lease_sub,
+    )
+
+    # Before anyone claims the lease, neither candidate may claim/ack.
+    lease_client.publish("lease", "LEASE_OLD_BODY", event_id="lease-e1")
+    scope_before_takeover = lease_client.change_scope(
+        lease_id, {"channels": ["lease", "standby"]}
+    )
+    lease_client.publish("standby", "LEASE_AFTER_MARKER_BODY", event_id="lease-e2")
+    unowned = lease_client.lease_status(lease_id)
+    report.check(
+        unowned["lease_enabled"] and unowned["lease_holder"] is None,
+        "lease starts unowned until a worker claims it",
+        unowned,
+    )
+    try:
+        lease_client.next_delivery(lease_id)
+        report.check(False, "next without a lease is rejected")
+    except BrokerClientError as exc:
+        report.check(
+            exc.status == 409 and exc.payload["error"]["code"] == "lease_required",
+            "claiming without the current lease is rejected",
+            exc.payload,
+        )
+
+    primary = lease_client.acquire_lease(lease_id, holder="worker-primary", lease_ms=400)
+    report.check(
+        primary["lease_acquired"] and primary["lease_generation"] == 1,
+        "primary worker acquires the first lease generation",
+        primary,
+    )
+    renewed = lease_client.acquire_lease(lease_id, holder="worker-primary", lease_ms=400)
+    report.check(
+        not renewed["lease_acquired"]
+        and renewed["lease_token"] == primary["lease_token"]
+        and renewed["lease_generation"] == primary["lease_generation"],
+        "an incumbent renewal keeps the same token/generation (slow item keeps its lease)",
+        {"primary": primary, "renewed": renewed},
+    )
+    try:
+        lease_client.acquire_lease(lease_id, holder="worker-standby", lease_ms=400)
+        report.check(False, "standby cannot steal a live lease")
+    except BrokerClientError as exc:
+        report.check(
+            exc.status == 409 and exc.payload["error"]["code"] == "lease_not_available",
+            "standby is refused while the incumbent lease is live",
+            exc.payload,
+        )
+
+    # The primary claims the backlog, renews twice while "processing", then
+    # disappears without acking: the item stays first-unacknowledged.
+    first_item = lease_client.next_delivery(
+        lease_id,
+        lease_token=primary["lease_token"],
+        lease_generation=primary["lease_generation"],
+    )["delivery"]
+    report.check(
+        first_item["kind"] == "marker" and first_item["position"] == 1,
+        "primary claims the creation marker first",
+        first_item,
+    )
+    for _ in range(2):
+        lease_client.acquire_lease(lease_id, holder="worker-primary", lease_ms=400)
+    report.check(
+        lease_client.lease_status(lease_id)["lease_holder"] == "worker-primary",
+        "continued renewals keep the incumbent eligible during a long item",
+    )
+    time.sleep(0.45)  # incumbent stops renewing; eligibility lapses
+
+    standby = lease_client.acquire_lease(lease_id, holder="worker-standby", lease_ms=400)
+    report.check(
+        standby["lease_acquired"]
+        and standby["lease_generation"] == primary["lease_generation"] + 1
+        and standby["lease_token"] != primary["lease_token"],
+        "standby takes over after the incumbent is unreachable and eligibility expires",
+        {"primary": primary, "standby": standby},
+    )
+    resumed = lease_client.next_delivery(
+        lease_id,
+        lease_token=standby["lease_token"],
+        lease_generation=standby["lease_generation"],
+    )["delivery"]
+    report.check(
+        resumed["delivery_id"] == first_item["delivery_id"]
+        and resumed["kind"] == "marker",
+        "standby resumes from the first unacknowledged item rather than skipping it",
+        resumed,
+    )
+
+    old_token = primary["lease_token"]
+    old_generation = primary["lease_generation"]
+    try:
+        lease_client.next_delivery(
+            lease_id, lease_token=old_token, lease_generation=old_generation
+        )
+        report.check(False, "late next with the old lease is rejected")
+    except BrokerClientError as exc:
+        report.check(
+            exc.status == 409 and exc.payload["error"]["code"] == "stale_lease",
+            "a late claim from the previous tenure cannot get an item",
+            exc.payload,
+        )
+    try:
+        lease_client.ack(
+            lease_id,
+            first_item["delivery_id"],
+            lease_token=old_token,
+            lease_generation=old_generation,
+        )
+        report.check(False, "late ack with the old lease is rejected")
+    except BrokerClientError as exc:
+        report.check(
+            exc.status == 409 and exc.payload["error"]["code"] == "stale_lease",
+            "a late ack reusing the same delivery_id cannot advance the cursor",
+            exc.payload,
+        )
+
+    standby_ack = lease_client.ack(
+        lease_id,
+        resumed["delivery_id"],
+        lease_token=standby["lease_token"],
+        lease_generation=standby["lease_generation"],
+    )
+    report.check(
+        standby_ack["acknowledged"] and standby_ack["ack_position"] == 1,
+        "the current lease holder can acknowledge and advance the cursor",
+        standby_ack,
+    )
+
+    backlog_order = []
+    while True:
+        response = lease_client.next_delivery(
+            lease_id,
+            lease_token=standby["lease_token"],
+            lease_generation=standby["lease_generation"],
+        )
+        delivery = response.get("delivery")
+        if delivery is None:
+            break
+        ack = lease_client.ack(
+            lease_id,
+            delivery["delivery_id"],
+            lease_token=standby["lease_token"],
+            lease_generation=standby["lease_generation"],
+        )
+        if not ack.get("acknowledged"):
+            raise RuntimeError(f"standby ack failed: {ack}")
+        backlog_order.append(
+            (delivery["kind"], delivery.get("event_id") or delivery.get("marker_id"))
+        )
+    report.check(
+        [item[0] for item in backlog_order] == ["event", "marker", "event"]
+        and backlog_order[0][1] == "lease-e1"
+        and backlog_order[1][1] == scope_before_takeover["marker_id"]
+        and backlog_order[2][1] == "lease-e2",
+        "standby processes backlog and handoff marker in original commit order",
+        backlog_order,
+    )
+
+    # Lease state must survive a broker restart: the incumbent token/generation
+    # keep working, and an old tenure stays stale across the restart.
+    main_server.restart()
+    restarted_lease = BrokerClient(main_server.base_url, timeout=10.0)
+    status_after_restart = restarted_lease.lease_status(lease_id)
+    report.check(
+        status_after_restart["lease_generation"] == standby["lease_generation"]
+        and status_after_restart["lease_holder"] == "worker-standby",
+        "lease tenure survives broker restart",
+        status_after_restart,
+    )
+    try:
+        restarted_lease.ack(
+            lease_id,
+            first_item["delivery_id"],
+            lease_token=old_token,
+            lease_generation=old_generation,
+        )
+        report.check(False, "old-tenure ack is rejected after restart")
+    except BrokerClientError as exc:
+        report.check(
+            exc.status == 409
+            and exc.payload["error"]["code"] in ("stale_lease", "ack_not_current"),
+            "a late ack from before the restart cannot advance the cursor",
+            exc.payload,
+        )
+    post_restart_pub = restarted_lease.publish(
+        "standby", "LEASE_POST_RESTART_BODY", event_id="lease-e3"
+    )
+    try:
+        restarted_lease.next_delivery(
+            lease_id, lease_token=old_token, lease_generation=old_generation
+        )
+        report.check(False, "post-restart late next is rejected")
+    except BrokerClientError as exc:
+        report.check(
+            exc.status == 409 and exc.payload["error"]["code"] == "stale_lease",
+            "post-restart late claim still cannot read a delivery",
+            exc.payload,
+        )
+    tail = restarted_lease.next_delivery(
+        lease_id,
+        lease_token=standby["lease_token"],
+        lease_generation=standby["lease_generation"],
+    )["delivery"]
+    report.check(
+        tail["event_id"] == "lease-e3" and tail["body"] == "LEASE_POST_RESTART_BODY",
+        "current tenure reads the post-restart event",
+        tail,
+    )
+    restarted_lease.ack(
+        lease_id,
+        tail["delivery_id"],
+        lease_token=standby["lease_token"],
+        lease_generation=standby["lease_generation"],
+    )
+
+    # ------------------------------------------------------------------ 6b
+    report.section("6b. 未开启主备的订阅沿用原有领取/逐项确认/旧确认重试")
+    plain = restarted_lease.create_subscription(
+        name="plain-duty", scope={"channels": ["plain"]}, lease_enabled=False
+    )
+    plain_id = plain["subscription_id"]
+    report.check(
+        plain["lease_enabled"] is False, "plain subscription is not in lease mode"
+    )
+    restarted_lease.publish("plain", "PLAIN_BODY", event_id="plain-e1")
+    plain_marker = restarted_lease.next_delivery(plain_id)["delivery"]
+    duplicate = restarted_lease.ack(
+        plain_id, plain_marker["delivery_id"]
+    )
+    report.check(
+        duplicate["acknowledged"] and not duplicate["duplicate"]
+        and duplicate["ack_position"] == 1,
+        "plain subscription claims and strictly acknowledges with no lease token",
+        duplicate,
+    )
+    try:
+        plain_again = restarted_lease.ack(plain_id, plain_marker["delivery_id"])
+    except BrokerClientError as exc:
+        raise AssertionError(f"plain duplicate ack should be accepted: {exc.payload}")
+    report.check(
+        plain_again.get("duplicate") is True,
+        "plain subscription keeps the original duplicate-ack retry behavior",
+        plain_again,
+    )
+    plain_event = restarted_lease.next_delivery(plain_id)["delivery"]
+    report.check(
+        plain_event["event_id"] == "plain-e1",
+        "plain subscription claims the next item after ack",
+        plain_event,
+    )
+    restarted_lease.ack(plain_id, plain_event["delivery_id"])
+    try:
+        restarted_lease.next_delivery(plain_id, lease_token="bogus", lease_generation=99)
+        report.check(
+            True, "an unused lease token is ignored for a plain subscription"
+        )
+    except BrokerClientError as exc:
+        report.check(
+            False, "lease parameters must not affect plain subscriptions", exc.payload
+        )
+
     elapsed = report.elapsed()
     print(f"\n[selftest] ALL CHECKS PASSED: {report.passed} checks in {elapsed:.2f}s")
     print(f"[selftest] runtime directory (databases/logs/snapshots): {runtime_dir}")

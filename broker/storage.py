@@ -38,6 +38,11 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     acked_delivery_id TEXT,
     acked_item_ref TEXT,
     status TEXT NOT NULL DEFAULT 'active',
+    lease_enabled INTEGER NOT NULL DEFAULT 0,
+    lease_generation INTEGER NOT NULL DEFAULT 0,
+    lease_token TEXT,
+    lease_holder TEXT,
+    lease_expires_ms INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -81,6 +86,7 @@ CREATE TABLE IF NOT EXISTS ack_log (
     item_type TEXT NOT NULL,
     item_ref TEXT NOT NULL,
     item_seq INTEGER,
+    lease_generation INTEGER NOT NULL DEFAULT 0,
     acked_at TEXT NOT NULL,
     UNIQUE(subscription_id, position)
 );
@@ -110,10 +116,39 @@ class Store:
         self._write.row_factory = sqlite3.Row
         self._write.execute("PRAGMA busy_timeout=30000")
         self._write.executescript(SCHEMA)
+        self._migrate_schema()
         # The schema script leaves journal mode in WAL for file databases.
         # Ensure the write connection has the same foreign-key setting.
         self._write.execute("PRAGMA foreign_keys=ON")
         self._closed = False
+
+    def _migrate_schema(self) -> None:
+        """Additively upgrade databases created before lease support."""
+        sub_columns = {
+            row["name"]
+            for row in self._write.execute("PRAGMA table_info(subscriptions)").fetchall()
+        }
+        lease_columns = {
+            "lease_enabled": "INTEGER NOT NULL DEFAULT 0",
+            "lease_generation": "INTEGER NOT NULL DEFAULT 0",
+            "lease_token": "TEXT",
+            "lease_holder": "TEXT",
+            "lease_expires_ms": "INTEGER NOT NULL DEFAULT 0",
+        }
+        for name, definition in lease_columns.items():
+            if name not in sub_columns:
+                self._write.execute(
+                    f"ALTER TABLE subscriptions ADD COLUMN {name} {definition}"
+                )
+
+        ack_columns = {
+            row["name"]
+            for row in self._write.execute("PRAGMA table_info(ack_log)").fetchall()
+        }
+        if "lease_generation" not in ack_columns:
+            self._write.execute(
+                "ALTER TABLE ack_log ADD COLUMN lease_generation INTEGER NOT NULL DEFAULT 0"
+            )
 
     def read_conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=30.0, isolation_level=None)
@@ -187,6 +222,7 @@ class Store:
         revision: int,
         created_seq: int,
         created_at: str,
+        lease_enabled: bool = False,
         meter: WriteMeter | None = None,
     ) -> None:
         values = {
@@ -202,17 +238,47 @@ class Store:
             "subscriptions.created_at": created_at,
             "subscriptions.updated_at": created_at,
         }
+        lease_values = (
+            {
+                "subscriptions.lease_enabled": 1,
+                "subscriptions.lease_generation": 0,
+                "subscriptions.lease_token": None,
+                "subscriptions.lease_holder": None,
+                "subscriptions.lease_expires_ms": 0,
+            }
+            if lease_enabled
+            else {}
+        )
         if meter is not None:
             meter.add_mapping(values)
+            meter.add_mapping(lease_values)
         conn.execute(
             """
             INSERT INTO subscriptions(
                 id, name, current_scope_json, current_revision, created_seq,
                 ack_position, acked_delivery_id, acked_item_ref, status,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                created_at, updated_at, lease_enabled, lease_generation,
+                lease_token, lease_holder, lease_expires_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            tuple(values.values()),
+            (
+                sub_id,
+                name,
+                scope_json,
+                revision,
+                created_seq,
+                0,
+                None,
+                None,
+                "active",
+                created_at,
+                created_at,
+                1 if lease_enabled else 0,
+                0,
+                None,
+                None,
+                0,
+            ),
         )
 
     def insert_scope_marker(
@@ -339,6 +405,62 @@ class Store:
         )
         return cur.rowcount
 
+    def update_lease(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        sub_id: str,
+        generation: int,
+        token: str,
+        holder: str,
+        expires_ms: int,
+        updated_at: str,
+        meter: WriteMeter | None = None,
+    ) -> int:
+        self.count(meter, "subscriptions.lease_generation", generation)
+        self.count(meter, "subscriptions.lease_token", token)
+        self.count(meter, "subscriptions.lease_holder", holder)
+        self.count(meter, "subscriptions.lease_expires_ms", expires_ms)
+        self.count(meter, "subscriptions.updated_at", updated_at)
+        cur = conn.execute(
+            """
+            UPDATE subscriptions
+               SET lease_generation = ?,
+                   lease_token = ?,
+                   lease_holder = ?,
+                   lease_expires_ms = ?,
+                   updated_at = ?
+             WHERE id = ?
+            """,
+            (generation, token, holder, expires_ms, updated_at, sub_id),
+        )
+        return cur.rowcount
+
+    def clear_lease(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        sub_id: str,
+        updated_at: str,
+        meter: WriteMeter | None = None,
+    ) -> int:
+        self.count(meter, "subscriptions.lease_token", None)
+        self.count(meter, "subscriptions.lease_holder", None)
+        self.count(meter, "subscriptions.lease_expires_ms", 0)
+        self.count(meter, "subscriptions.updated_at", updated_at)
+        cur = conn.execute(
+            """
+            UPDATE subscriptions
+               SET lease_token = NULL,
+                   lease_holder = NULL,
+                   lease_expires_ms = 0,
+                   updated_at = ?
+             WHERE id = ?
+            """,
+            (updated_at, sub_id),
+        )
+        return cur.rowcount
+
     def insert_ack_log(
         self,
         conn: sqlite3.Connection,
@@ -350,13 +472,14 @@ class Store:
         item_ref: str,
         item_seq: int | None,
         acked_at: str,
+        lease_generation: int = 0,
     ) -> None:
         conn.execute(
             """
             INSERT INTO ack_log(
                 subscription_id, position, delivery_id, item_type,
-                item_ref, item_seq, acked_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                item_ref, item_seq, lease_generation, acked_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 sub_id,
@@ -365,6 +488,7 @@ class Store:
                 item_type,
                 item_ref,
                 item_seq,
+                lease_generation,
                 acked_at,
             ),
         )
