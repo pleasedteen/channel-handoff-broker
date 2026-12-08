@@ -11,7 +11,11 @@
 - 订阅者重连或代理重启后，从 SQLite 中记录的首个未确认项继续；
 - 本地分批清理无人需要的事件正文，离线订阅待处理正文保留；
 - 发布事务只写固定数量的状态字段，逻辑写入字节数与匹配订阅数无关；
-- 附带 19 条本地模拟发布数据、订阅配置、HTTP 接口文档和 80 秒内可跑完的自检命令。
+- 空队列长轮询基于每订阅变更通知：128 个空订阅同时挂起时进程线程数最多增加 16，
+  一次查空后安静等待期间不反复查库；
+- 匹配事件或订阅交接标记提交后一秒内唤醒对应订阅；无关发布不唤醒也不逐订阅查库；
+- 附带 19 条本地模拟发布数据、订阅配置、HTTP 接口文档、80 秒内可跑完的自检命令，
+  以及一条本地并发自检命令。
 
 详细接口见 [`docs/API.md`](docs/API.md)。
 
@@ -48,6 +52,45 @@ python3 -I scripts/self_test.py
 远低于 80 秒限制；不需要安装依赖，因此没有依赖安装时间。脚本退出码为 `0`
 表示全部通过，非 `0` 表示失败并输出首个失败项和服务器日志路径。
 
+## 并发自检命令
+
+在项目根目录执行：
+
+```bash
+python3 scripts/concurrency_check.py
+```
+
+也可以使用隔离模式：
+
+```bash
+python3 -I scripts/concurrency_check.py
+```
+
+该命令在 80 秒内完成，启动一个真实 HTTP broker 子进程并输出：
+
+1. **并发等待情况**：创建 128 个空订阅并各挂起一个长轮询，报告
+   `waiting_requests=128`、空载线程数、峰值线程数和线程增长；据此断言
+   `thread_growth <= 16`；
+2. **查询次数**：在一个安静等待窗口内采样 broker 的 read 连接计数（每打开一次
+   SQLite 读连接计一次），断言等待期间逐订阅交付查询为 `0`；再发布一条无关事件，
+   断言它匹配 `0` 个订阅、既没有提前结束等待也没有产生逐订阅查库；
+3. **唤醒用时**：为每个订阅发布一条匹配事件，测量从发布到对应 `/next` 返回当前
+   项的最大/中位用时，并额外测量一次订阅交接标记的唤醒用时，断言均不超过 1 秒；
+   还验证“首次查空与开始等待之间的提交”不会丢失。
+
+示例输出（连续多次运行）：
+
+```text
+  concurrent waiting situation waiting_requests=128 idle_threads=2 peak_threads=9 thread_growth=7 thread_growth_limit=16
+  quiet wait window seconds=2.01 delivery_db_reads=0 ...
+  unrelated publish matched_subscriptions=0 db_reads_for_publish=2 waiting_requests_after=128 wakeups=0
+  matching-event wakeup awakened=128 total=128 max_latency=0.379s median_latency=0.187s
+[check] ALL CONCURRENCY CHECKS PASSED in 3.97s
+```
+
+对同一份代码，旧式“每 30 毫秒轮询一次”的空队列长轮询在 128 个并发等待时会把
+线程数推到约 69，因此该命令会以非 `0` 退出。
+
 ## 目录结构
 
 ```text
@@ -70,6 +113,7 @@ python3 -I scripts/self_test.py
 │   └── cli.py                      # serve/publish-file/worker/cleanup/log
 └── scripts
     ├── self_test.py                # 80 秒内完成的端到端测试
+    ├── concurrency_check.py        # 空队列长轮询并发自检（线程/查询/唤醒用时）
     ├── publish_simulated.py        # 发布随项目附带的模拟数据
     └── duty_worker.py              # 启动值班 worker 的便捷入口
 ```

@@ -27,11 +27,18 @@ SQLite 事务。因此：
 
 ### `GET /health`
 
-返回服务状态、数据库路径、进程启动时间、当前 `commit_seq` 和进程内计数。
+返回服务状态、数据库路径、进程启动时间、当前 `commit_seq`、当前挂起的空队列
+长轮询数量 `waiting_requests`、累计打开的 SQLite 读连接数 `db_read_connections`
+和进程内计数。
 
 ```bash
 curl -sS http://127.0.0.1:18080/health
 ```
+
+`GET /v1/admin/metrics` 返回同样的 `stats`、`commit_seq`、`waiting_requests` 与
+`db_read_connections`。`stats` 中与本功能相关的计数字段为 `delivery_checks`
+（交付流检查次数）、`wait_registrations` / `wait_wakeups` / `wait_timeouts`
+（长轮询注册、被唤醒、超时次数）。
 
 ### `GET /v1/commit-log?limit=200&after_seq=0`
 
@@ -191,6 +198,18 @@ worker 会先逐项收到旧事件，然后才收到标记；在标记处理函�
 
 `wait_seconds` 最大 30；也可以使用 `GET /v1/subscriptions/{id}/next?wait_seconds=1`。
 
+长轮询在队列为空时的行为：
+
+- 请求先对当前交付流查空一次；为空则挂起到 `wait_seconds` 到期，期间**不重复查库**；
+- 只有会影响该订阅交付流的提交才会唤醒它：按当时有效范围匹配到该订阅的事件，
+  以及该订阅自己的范围交接标记；
+- 无关频道的发布会立即 `return`（发布响应中 `matched_subscription_count` 不含该
+  等待中的订阅），既不提前结束等待，也不触发逐订阅查库；
+- 唤醒后会重新检查一次交付流并返回当前项；第一次查空与开始等待之间发生的提交
+  （版本校验）也不会丢失，同样在一秒内返回；
+- 每个挂起的空队列请求不再占用一个操作系统线程，128 个并发空队列等待只增加有限
+  的服务线程（少于 16 个）。
+
 有交付项时：
 
 ```json
@@ -293,6 +312,12 @@ curl -sS -X POST http://127.0.0.1:18080/v1/subscriptions/sub_.../ack \
 ```bash
 python3 -m broker.cli cleanup --url http://127.0.0.1:18080 --dry-run
 python3 -m broker.cli cleanup --batch-size 100
+```
+
+长轮询并发自检（80 秒内输出并发等待、查询次数、唤醒用时）：
+
+```bash
+python3 scripts/concurrency_check.py
 ```
 
 清理只把 `events.body` 置为 `NULL` 并设置 `body_deleted=1`、

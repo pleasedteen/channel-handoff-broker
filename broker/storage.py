@@ -114,13 +114,22 @@ class Store:
         # Ensure the write connection has the same foreign-key setting.
         self._write.execute("PRAGMA foreign_keys=ON")
         self._closed = False
+        self._read_count_lock = threading.Lock()
+        self._read_connection_count = 0
 
     def read_conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=30.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA foreign_keys=ON")
+        with self._read_count_lock:
+            self._read_connection_count += 1
         return conn
+
+    @property
+    def read_connection_count(self) -> int:
+        with self._read_count_lock:
+            return self._read_connection_count
 
     def close(self) -> None:
         with self.write_lock:

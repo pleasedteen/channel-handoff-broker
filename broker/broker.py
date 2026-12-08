@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import bisect
 import json
@@ -12,7 +13,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from .accounting import WriteMeter
 from .errors import BrokerError, ConflictError, NotFoundError
@@ -38,12 +39,79 @@ def new_id(prefix: str) -> str:
     return f"{prefix}_{secrets.token_hex(8)}"
 
 
+class WaitHub:
+    """Per-subscription change notifications for empty-queue long polling.
+
+    A waiter never polls the database while the queue is quiet.  It reads the
+    subscription's commit version *before* checking the delivery stream and
+    registers only if the version is still current.  Every commit that can add
+    an item to a subscription's stream bumps that subscription's version after
+    the transaction has committed and wakes its registered callbacks.  This
+    closes the gap between the first empty check and the start of waiting:
+    either the version changed (forcing an immediate re-check) or the waiter
+    is already registered when the notification arrives.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._versions: dict[str, int] = {}
+        self._waiters: dict[str, list[Callable[[], None]]] = {}
+
+    def version(self, sub_id: str) -> int:
+        with self._lock:
+            return self._versions.get(sub_id, 0)
+
+    def register(
+        self,
+        sub_id: str,
+        expected_version: int,
+        callback: Callable[[], None],
+    ) -> bool:
+        """Register a callback unless a relevant commit already happened."""
+        with self._lock:
+            if self._versions.get(sub_id, 0) != expected_version:
+                return False
+            self._waiters.setdefault(sub_id, []).append(callback)
+            return True
+
+    def unregister(self, sub_id: str, callback: Callable[[], None]) -> None:
+        with self._lock:
+            waiters = self._waiters.get(sub_id)
+            if not waiters:
+                return
+            try:
+                waiters.remove(callback)
+            except ValueError:
+                pass
+            if not waiters:
+                self._waiters.pop(sub_id, None)
+
+    def notify(self, sub_ids: list[str]) -> int:
+        """Bump versions and wake waiters; returns the number of callbacks run."""
+        callbacks: list[Callable[[], None]] = []
+        with self._lock:
+            for sub_id in dict.fromkeys(sub_ids):
+                self._versions[sub_id] = self._versions.get(sub_id, 0) + 1
+                callbacks.extend(self._waiters.get(sub_id, ()))
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:  # noqa: BLE001 - a bad waiter must not break commits
+                pass
+        return len(callbacks)
+
+    def waiting_count(self) -> int:
+        with self._lock:
+            return sum(len(waiters) for waiters in self._waiters.values())
+
+
 class Broker:
     """SQLite-backed broker with append-only commit ordering."""
 
     def __init__(self, db_path: str):
         self.db_path = str(db_path)
         self.store = Store(self.db_path)
+        self.hub = WaitHub()
         self.started_at = utc_now_iso()
         self._stats_lock = threading.Lock()
         self._stats = {
@@ -52,6 +120,10 @@ class Broker:
             "acknowledgements": 0,
             "cleanup_deleted_bodies": 0,
             "cleanup_deleted_bytes": 0,
+            "delivery_checks": 0,
+            "wait_wakeups": 0,
+            "wait_timeouts": 0,
+            "wait_registrations": 0,
         }
 
     def close(self) -> None:
@@ -101,6 +173,8 @@ class Broker:
             "db_path": self.db_path,
             "started_at": self.started_at,
             "commit_seq": commit_seq,
+            "waiting_requests": self.hub.waiting_count(),
+            "db_read_connections": self.store.read_connection_count,
             "stats": self.stats(),
         }
 
@@ -407,6 +481,8 @@ class Broker:
         except sqlite3.IntegrityError as exc:
             raise ConflictError("scope marker conflict", code="scope_marker_conflict") from exc
 
+        # A new marker is a new stream item for this subscription only.
+        self.hub.notify([sub_id])
         self._bump_stat("scope_changes")
         result = self.get_subscription(sub_id)
         result.update(
@@ -508,6 +584,10 @@ class Broker:
             ) from exc
 
         matched_ids = self.matching_subscription_ids(seq, channel)
+        if matched_ids:
+            # The commit is visible now; wake only subscriptions whose stream
+            # could gain this event.  Unrelated publishers wake nobody.
+            self.hub.notify(matched_ids)
         self._bump_stat("published")
         return {
             "event_id": event_id,
@@ -614,50 +694,129 @@ class Broker:
             item["delivery_id"] = f"dlv:{sub_id}:{position}"
         return items
 
-    def next_delivery(
-        self, sub_id: str, wait_seconds: float = 0.0
-    ) -> dict[str, Any]:
+    def _check_delivery(self, sub_id: str) -> dict[str, Any]:
+        """Read the subscription's current stream once and report the head."""
+        self._bump_stat("delivery_checks")
+        conn = self.store.read_conn()
         try:
-            wait = float(wait_seconds or 0.0)
-        except (TypeError, ValueError) as exc:
-            raise BrokerError("wait_seconds must be a number", code="invalid_wait") from exc
-        wait = max(0.0, min(wait, 30.0))
-        sub_id = self.resolve_subscription_id(sub_id)
-        deadline = time.monotonic() + wait
-
-        while True:
-            conn = self.store.read_conn()
-            try:
-                row = conn.execute(
-                    "SELECT * FROM subscriptions WHERE id = ?", (sub_id,)
-                ).fetchone()
-                if row is None:
-                    raise NotFoundError(
-                        f"subscription {sub_id!r} not found",
-                        code="subscription_not_found",
-                    )
-                items = self._build_stream(conn, row)
-                ack_position = int(row["ack_position"])
-                if ack_position < len(items):
-                    delivery = dict(items[ack_position])
-                    return {
-                        "delivery": delivery,
-                        "ack_position": ack_position,
-                        "next_position": ack_position + 1,
-                        "stream_length": len(items),
-                    }
-                empty = {
-                    "delivery": None,
+            row = conn.execute(
+                "SELECT * FROM subscriptions WHERE id = ?", (sub_id,)
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(
+                    f"subscription {sub_id!r} not found",
+                    code="subscription_not_found",
+                )
+            items = self._build_stream(conn, row)
+            ack_position = int(row["ack_position"])
+            if ack_position < len(items):
+                delivery = dict(items[ack_position])
+                return {
+                    "delivery": delivery,
                     "ack_position": ack_position,
                     "next_position": ack_position + 1,
                     "stream_length": len(items),
                 }
-            finally:
-                conn.close()
+            return {
+                "delivery": None,
+                "ack_position": ack_position,
+                "next_position": ack_position + 1,
+                "stream_length": len(items),
+            }
+        finally:
+            conn.close()
 
-            if wait <= 0 or time.monotonic() >= deadline:
-                return empty
-            time.sleep(0.03)
+    def _clamp_wait(self, wait_seconds: Any) -> float:
+        try:
+            wait = float(wait_seconds or 0.0)
+        except (TypeError, ValueError) as exc:
+            raise BrokerError("wait_seconds must be a number", code="invalid_wait") from exc
+        return max(0.0, min(wait, 30.0))
+
+    def next_delivery(
+        self, sub_id: str, wait_seconds: float = 0.0
+    ) -> dict[str, Any]:
+        """Claim the current item, optionally waiting for a change notification.
+
+        The queue is checked once.  If it is empty the caller registers with the
+        per-subscription wait hub and sleeps on an event; it performs no
+        database reads while quiet and is woken only by commits that can add an
+        item to *this* subscription's stream.
+        """
+        wait = self._clamp_wait(wait_seconds)
+        sub_id = self.resolve_subscription_id(sub_id)
+        deadline = time.monotonic() + wait
+
+        while True:
+            version = self.hub.version(sub_id)
+            result = self._check_delivery(sub_id)
+            if result["delivery"] is not None:
+                return result
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return result
+
+            event = threading.Event()
+            if not self.hub.register(sub_id, version, event.set):
+                # A relevant commit landed between the version read and the
+                # empty check; re-check immediately instead of sleeping.
+                continue
+            self._bump_stat("wait_registrations")
+            try:
+                woke = event.wait(timeout=remaining)
+            finally:
+                self.hub.unregister(sub_id, event.set)
+            if not woke:
+                self._bump_stat("wait_timeouts")
+                return self._check_delivery(sub_id)
+            self._bump_stat("wait_wakeups")
+
+    async def next_delivery_async(
+        self,
+        sub_id: str,
+        wait_seconds: float = 0.0,
+        *,
+        executor: Any = None,
+    ) -> dict[str, Any]:
+        """Async variant used by the HTTP server: no thread per waiting request.
+
+        ``executor`` bounds the short SQLite checks onto the server's fixed
+        worker pool; while a wait is suspended no worker thread is held.
+        """
+        loop = asyncio.get_running_loop()
+        wait = self._clamp_wait(wait_seconds)
+        sub_id = await loop.run_in_executor(executor, self.resolve_subscription_id, sub_id)
+        deadline = loop.time() + wait
+
+        while True:
+            version = self.hub.version(sub_id)
+            result = await loop.run_in_executor(executor, self._check_delivery, sub_id)
+            if result["delivery"] is not None:
+                return result
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return result
+
+            event = asyncio.Event()
+
+            def wake(event: asyncio.Event = event, loop: asyncio.AbstractEventLoop = loop) -> None:
+                loop.call_soon_threadsafe(event.set)
+
+            if not self.hub.register(sub_id, version, wake):
+                continue
+            self._bump_stat("wait_registrations")
+            try:
+                woke = True
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    woke = False
+            finally:
+                self.hub.unregister(sub_id, wake)
+            if not woke:
+                self._bump_stat("wait_timeouts")
+                return await loop.run_in_executor(executor, self._check_delivery, sub_id)
+            self._bump_stat("wait_wakeups")
 
     def acknowledge(self, sub_id: str, delivery_id: str) -> dict[str, Any]:
         if not isinstance(delivery_id, str) or not delivery_id.strip():

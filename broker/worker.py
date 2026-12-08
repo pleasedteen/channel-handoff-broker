@@ -117,9 +117,9 @@ class DutyWorker:
         while self.max_items is None or self.processed_items < self.max_items:
             try:
                 had_item = self.run_once()
-                if not had_item:
-                    # The server long-polls for poll_wait_seconds; a short
-                    # local yield avoids a tight retry loop if wait is zero.
+                if not had_item and self.poll_wait_seconds <= 0:
+                    # A zero wait returns immediately; yield briefly so a
+                    # caller asking for wait=0 does not spin the CPU.
                     time.sleep(0.05)
             except BrokerClientError as exc:
                 self.output(
