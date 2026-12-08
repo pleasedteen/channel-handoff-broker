@@ -38,6 +38,12 @@ class DutyWorker:
         self.processed_items = 0
         self.markers_seen = 0
         self.events_seen = 0
+        # Audit trail of the rules actually applied to each claimed item and
+        # the exact delivery id acknowledged.  Tests and operators can use it
+        # to verify handoff ordering and confirmation targets after reconnect
+        # or a lost ack response.
+        self.rule_history: list[dict[str, Any]] = []
+        self.ack_history: list[dict[str, Any]] = []
 
     def ensure_subscription(self) -> dict[str, Any]:
         subscription = self.client.ensure_subscription(
@@ -53,10 +59,29 @@ class DutyWorker:
         )
         return subscription
 
+    def _record_rule(
+        self, delivery: dict[str, Any], scope: dict[str, list[str]], source: str
+    ) -> None:
+        self.rule_history.append(
+            {
+                "kind": delivery["kind"],
+                "seq": delivery.get("seq"),
+                "position": delivery.get("position"),
+                "item_ref": delivery.get("item_ref"),
+                "delivery_id": delivery.get("delivery_id"),
+                "scope": scope,
+                "scope_source": source,
+            }
+        )
+
     def handle_marker(self, delivery: dict[str, Any]) -> None:
         new_scope = delivery["scope"]
+        # Markers are the ordered rule-switch points: applying the marker's own
+        # scope here keeps rule changes in commit/delivery order even after a
+        # reconnect that adopted the subscription's newest scope.
         self.local_scope = new_scope
         self.markers_seen += 1
+        self._record_rule(delivery, new_scope, "marker")
         self.output(
             f"[duty:{self.name}] HANDOFF marker={delivery['marker_id']} "
             f"revision={delivery['revision']} seq={delivery['seq']} "
@@ -66,6 +91,26 @@ class DutyWorker:
 
     def handle_event(self, delivery: dict[str, Any]) -> None:
         self.events_seen += 1
+        # The broker attaches the scope that was effective when this event was
+        # committed (the latest marker before its seq).  That historical scope
+        # is the rule the duty program must use for THIS claimed event; the
+        # subscription's current scope may already be several revisions ahead
+        # (and another client may have advanced the cursor while we were
+        # reconnecting).  Fall back to the last applied marker scope only for
+        # servers that do not embed the field.
+        historical_scope = delivery.get("scope")
+        if isinstance(historical_scope, dict):
+            rule_scope = historical_scope
+            source = "event_historical_scope"
+            self.local_scope = rule_scope
+        elif self.local_scope is not None:
+            rule_scope = self.local_scope
+            source = "last_marker_scope"
+        else:
+            rule_scope = self.requested_scope
+            source = "requested_scope"
+            self.local_scope = rule_scope
+        self._record_rule(delivery, rule_scope, source)
         body = delivery.get("body")
         if isinstance(body, (dict, list)):
             body_text = json.dumps(body, ensure_ascii=False, sort_keys=True)
@@ -78,7 +123,9 @@ class DutyWorker:
         self.output(
             f"[duty:{self.name}] EVENT position={delivery['position']} seq={delivery['seq']} "
             f"channel={delivery['channel']} type={delivery['event_type']} "
-            f"event_id={delivery['event_id']} body={body_text!r}"
+            f"event_id={delivery['event_id']} rules="
+            f"{json.dumps(rule_scope, ensure_ascii=False, sort_keys=True)} "
+            f"body={body_text!r}"
         )
 
     def run_once(self) -> bool:
@@ -100,6 +147,14 @@ class DutyWorker:
             self.handle_event(delivery)
 
         ack = self.client.ack(self.subscription_id, delivery["delivery_id"])
+        self.ack_history.append(
+            {
+                "delivery_id": delivery["delivery_id"],
+                "item_ref": delivery.get("item_ref"),
+                "ack_position": ack.get("ack_position"),
+                "duplicate": bool(ack.get("duplicate")),
+            }
+        )
         if ack.get("duplicate"):
             self.output(
                 f"[duty:{self.name}] duplicate ack accepted for {delivery['delivery_id']}"

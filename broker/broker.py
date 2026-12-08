@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import bisect
 import json
+import re
 import secrets
 import sqlite3
 import threading
@@ -526,8 +527,47 @@ class Broker:
 
     # -------------------------------------------------------------- delivery
 
+    @contextmanager
+    def _read_snapshot(self, conn: sqlite3.Connection) -> Iterator[None]:
+        """Read several tables from one consistent SQLite snapshot.
+
+        Read connections run in autocommit mode, so without an explicit read
+        transaction the marker and event queries inside ``_build_stream`` could
+        observe different commit states when a scope change commits between
+        them.  That torn view could attach one item's ordinal id to another
+        item's identity.  When the caller already holds a write transaction
+        (ack/cleanup on the write connection), its snapshot is reused.
+        """
+        started = not conn.in_transaction
+        if started:
+            conn.execute("BEGIN")
+        try:
+            yield
+        except BaseException:
+            if started:
+                conn.execute("ROLLBACK")
+            raise
+        else:
+            if started:
+                conn.execute("COMMIT")
+
     @staticmethod
-    def _event_item(row: sqlite3.Row) -> dict[str, Any]:
+    def _delivery_id_for(sub_id: str, item: dict[str, Any]) -> str:
+        """Stable delivery identity for a stream item.
+
+        The id encodes the item's durable ``item_ref`` rather than its current
+        ordinal position, so an event and a handoff marker can never share a
+        delivery id just because a rebuilt stream placed both at position N in
+        different snapshots or releases.
+        """
+        return f"dlv:{sub_id}:{item['item_ref']}"
+
+    @staticmethod
+    def _event_item(
+        row: sqlite3.Row,
+        effective_scope: dict[str, list[str]] | None = None,
+        matched_marker: sqlite3.Row | None = None,
+    ) -> dict[str, Any]:
         body_value: Any = None
         body_base64: str | None = None
         body_available = bool(row["body_deleted"]) == 0 and row["body"] is not None
@@ -550,7 +590,7 @@ class Broker:
         except json.JSONDecodeError:
             headers = {}
 
-        return {
+        item: dict[str, Any] = {
             "kind": "event",
             "seq": int(row["seq"]),
             "event_id": row["event_id"],
@@ -567,6 +607,19 @@ class Broker:
             "committed_at": row["created_at"],
             "item_ref": f"event:{int(row['seq'])}",
         }
+        if effective_scope is not None:
+            # The scope that was effective when this event committed (the
+            # latest marker with seq < event seq).  A duty program must apply
+            # THIS historical rule to the claimed event, even if the
+            # subscription's current scope has since moved on and even if
+            # another client advanced the cursor between reconnect and claim.
+            item["scope"] = effective_scope
+        if matched_marker is not None:
+            item["scope_json"] = matched_marker["scope_json"]
+            item["matched_marker_id"] = matched_marker["id"]
+            item["scope_revision"] = int(matched_marker["revision"])
+            item["scope_seq"] = int(matched_marker["seq"])
+        return item
 
     def _build_stream(self, conn: sqlite3.Connection, sub_row: sqlite3.Row) -> list[dict[str, Any]]:
         sub_id = sub_row["id"]
@@ -603,15 +656,16 @@ class Broker:
             marker_index = bisect.bisect_left(marker_seqs, int(event["seq"])) - 1
             if marker_index < 0:
                 continue
-            effective_scope = parse_scope_json(markers[marker_index]["scope_json"])
+            matched_marker = markers[marker_index]
+            effective_scope = parse_scope_json(matched_marker["scope_json"])
             if not scope_matches(effective_scope, event["channel"]):
                 continue
-            items.append(self._event_item(event))
+            items.append(self._event_item(event, effective_scope, matched_marker))
 
         items.sort(key=lambda item: item["seq"])
         for position, item in enumerate(items, start=1):
             item["position"] = position
-            item["delivery_id"] = f"dlv:{sub_id}:{position}"
+            item["delivery_id"] = self._delivery_id_for(sub_id, item)
         return items
 
     def next_delivery(
@@ -628,30 +682,34 @@ class Broker:
         while True:
             conn = self.store.read_conn()
             try:
-                row = conn.execute(
-                    "SELECT * FROM subscriptions WHERE id = ?", (sub_id,)
-                ).fetchone()
-                if row is None:
-                    raise NotFoundError(
-                        f"subscription {sub_id!r} not found",
-                        code="subscription_not_found",
-                    )
-                items = self._build_stream(conn, row)
-                ack_position = int(row["ack_position"])
-                if ack_position < len(items):
-                    delivery = dict(items[ack_position])
-                    return {
-                        "delivery": delivery,
+                with self._read_snapshot(conn):
+                    row = conn.execute(
+                        "SELECT * FROM subscriptions WHERE id = ?", (sub_id,)
+                    ).fetchone()
+                    if row is None:
+                        raise NotFoundError(
+                            f"subscription {sub_id!r} not found",
+                            code="subscription_not_found",
+                        )
+                    # The cursor row and the reconstructed stream come from
+                    # the same snapshot, so the returned delivery, its ordinal
+                    # position and ack_position describe one valid state.
+                    items = self._build_stream(conn, row)
+                    ack_position = int(row["ack_position"])
+                    if ack_position < len(items):
+                        delivery = dict(items[ack_position])
+                        return {
+                            "delivery": delivery,
+                            "ack_position": ack_position,
+                            "next_position": ack_position + 1,
+                            "stream_length": len(items),
+                        }
+                    empty = {
+                        "delivery": None,
                         "ack_position": ack_position,
                         "next_position": ack_position + 1,
                         "stream_length": len(items),
                     }
-                empty = {
-                    "delivery": None,
-                    "ack_position": ack_position,
-                    "next_position": ack_position + 1,
-                    "stream_length": len(items),
-                }
             finally:
                 conn.close()
 
@@ -741,6 +799,7 @@ class Broker:
                 }
 
             current_delivery_id = current["delivery_id"] if current is not None else None
+            current_item_ref = current["item_ref"] if current is not None else None
             raise ConflictError(
                 "The requested delivery is not the current unacknowledged item; "
                 "acknowledge the current item before claiming the next one.",
@@ -748,7 +807,11 @@ class Broker:
                 details={
                     "requested_delivery_id": delivery_id,
                     "current_delivery_id": current_delivery_id,
+                    "current_item_ref": current_item_ref,
                     "ack_position": ack_position,
+                    "legacy_positional_id": bool(
+                        re.fullmatch(rf"dlv:{re.escape(sub_id)}:\d+", delivery_id)
+                    ),
                 },
             )
 
@@ -756,18 +819,19 @@ class Broker:
 
     def _needed_event_seqs(self, conn: sqlite3.Connection) -> set[int]:
         needed: set[int] = set()
-        sub_rows = conn.execute("SELECT id FROM subscriptions").fetchall()
-        for summary in sub_rows:
-            row = conn.execute(
-                "SELECT * FROM subscriptions WHERE id = ?", (summary["id"],)
-            ).fetchone()
-            if row is None:
-                continue
-            items = self._build_stream(conn, row)
-            ack_position = int(row["ack_position"])
-            for item in items:
-                if item["kind"] == "event" and int(item["position"]) > ack_position:
-                    needed.add(int(item["seq"]))
+        with self._read_snapshot(conn):
+            sub_rows = conn.execute("SELECT id FROM subscriptions").fetchall()
+            for summary in sub_rows:
+                row = conn.execute(
+                    "SELECT * FROM subscriptions WHERE id = ?", (summary["id"],)
+                ).fetchone()
+                if row is None:
+                    continue
+                items = self._build_stream(conn, row)
+                ack_position = int(row["ack_position"])
+                for item in items:
+                    if item["kind"] == "event" and int(item["position"]) > ack_position:
+                        needed.add(int(item["seq"]))
         return needed
 
     def _reclaim_candidates(

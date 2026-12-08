@@ -7,8 +7,16 @@
 - 新订阅只接收建立提交之后、且按事件提交时有效范围匹配的事件；
 - 每次订阅范围创建/变更都在该订阅的交付流中追加带新范围的交接标记；
 - 事件和标记按全局提交顺序逐项交付，先处理旧范围积压，再在标记处切换规则；
-- 严格逐项确认：只能确认当前交付项，确认后才能领取下一项；
-- 订阅者重连或代理重启后，从 SQLite 中记录的首个未确认项继续；
+- 每个交付项使用与持久身份绑定的稳定 `delivery_id`
+  （`dlv:<订阅ID>:marker:<标记ID>` 或 `dlv:<订阅ID>:event:<提交序号>`），
+  事件项同时携带提交时匹配到的历史范围；位置序号 `position` 仅表示当前流中的次序；
+- 严格逐项确认：只能确认当前交付项，确认后才能领取下一项；确认校验的是稳定身份，
+  即使某次重建中事件和标记曾落在同一个位置序号上，也不会错认确认对象；
+- 订阅者重连或代理重启后，从 SQLite 中记录的首个未确认项继续；值班程序按所领
+  事件自带的历史范围应用规则，并按交接标记顺序切换；
+- 旧库直接升级：`ack_position` 与 `ack_log` 确认进度原样保留；旧的位置式
+  `dlv:<订阅>:<序号>` ID 若已在 `ack_log` 中，重发只算重复；未确认的旧 ID 不会
+  推进游标，重新领取拿到新的稳定 ID 后可正常确认；
 - 本地分批清理无人需要的事件正文，离线订阅待处理正文保留；
 - 发布事务只写固定数量的状态字段，逻辑写入字节数与匹配订阅数无关；
 - 附带 19 条本地模拟发布数据、订阅配置、HTTP 接口文档和 80 秒内可跑完的自检命令。
@@ -37,12 +45,17 @@ python3 -I scripts/self_test.py
 4. 构造旧范围积压、范围变更标记、错误确认、代理重启和断点续传；
 5. 验证重启前后 `commit_seq`/提交日志可比较；
 6. 验证分批清理、离线正文保留，以及清理期间独立客户端发布和确认；
-7. 用 1/32/64 个匹配订阅测量发布逻辑写入字节上界。
+7. 用 1/32/64 个匹配订阅测量发布逻辑写入字节上界；
+8. 用可控交错覆盖并发换范围/发布/领取：稳定交付身份与同一快照状态、
+   撕裂读注入下事件与标记不再共用确认 ID、双客户端竞争游标、
+   重连时按所领事件的历史范围应用规则、确认落盘但回包丢失后的接班、
+   代理重启后按标记顺序切换规则，以及用旧版位置式 ID 构造的旧库升级
+   （已确认旧 ID 只算重复、未确认旧 ID 不推进游标、重新领取可确认）。
 
 当前环境实测（连续多次运行）：
 
 ```text
-[selftest] ALL CHECKS PASSED: 65 checks in about 1.0–2.0s
+[selftest] ALL CHECKS PASSED: 178 checks in about 1.4–2.0s
 ```
 
 远低于 80 秒限制；不需要安装依赖，因此没有依赖安装时间。脚本退出码为 `0`
@@ -148,9 +161,15 @@ worker 的处理顺序是：
 
 1. `/next` 领取当前项；
 2. 如果是 `marker`，打印 `HANDOFF` 并把本地处理规则切换为标记中的新范围；
-3. 如果是 `event`，打印频道、序号、事件 ID 和正文；
-4. 处理成功后用返回的精确 `delivery_id` 调用 `/ack`；
+3. 如果是 `event`，按该事件交付项自带的 `scope`（提交时匹配到的历史范围）
+   应用规则，打印频道、序号、事件 ID、所用规则和正文；
+4. 处理成功后用返回的精确 `delivery_id`（稳定身份）调用 `/ack`；
 5. 只有确认当前项后，下一轮才会领取下一项。
+
+即使 worker 重连时从订阅记录读到的是“当前最新范围”，或另一个客户端在重连与
+领取之间推进了游标，worker 也会以实际领到的那一项携带的历史范围为准；丢失确认
+回包后重连，服务端已落盘的确认不会重复推进，worker 从首个未确认项继续，并仍按
+标记顺序切换规则。
 
 只想运行固定数量的交付项（例如演示）可加 `--max-items 2`：
 
@@ -250,7 +269,11 @@ while True:
         local_scope = delivery["scope"]
         print("switch rules:", local_scope)
     else:
-        print("process event:", delivery["channel"], delivery["body"])
+        # delivery["scope"] is the historical scope that matched this event
+        # at its commit time; use it instead of the subscription's newest scope.
+        event_scope = delivery.get("scope") or local_scope
+        print("process event under rules:", event_scope,
+              delivery["channel"], delivery["body"])
 
     client.ack(sub_id, delivery["delivery_id"])
 ```
@@ -260,7 +283,13 @@ while True:
 - 代理进程重启：SQLite 已提交数据和确认游标保留；worker 会自动重连。
 - worker 进程重启：使用相同 `--name` 复用订阅；若使用生成的 `subscription_id`，
   也可显式传入对应 API。
-- 网络超时但服务端可能已处理：重新调用 `/next` 会得到同一当前项；对已确认的
-  `delivery_id` 重复 `/ack` 返回 `duplicate: true`，不会跳项。
+- 网络超时但服务端可能已处理：重新调用 `/next` 会得到游标处的当前项；对已确认的
+  `delivery_id` 重复 `/ack` 返回 `duplicate: true`，不会跳项。若确认已落盘而回包
+  丢失，重连后从首个未确认项继续；worker 按交付项自带的历史范围处理事件、按标记
+  顺序切换规则。
+- 从旧版本升级数据库：`ack_position` 与 `ack_log` 保留，确认进度不丢失。旧的位置式
+  交付 ID（`dlv:<sub>:<数字>`）若属于已确认项，重发仍返回 `duplicate: true`；若属于
+  从未确认的旧领取，服务端返回 `409 ack_not_current` 且游标不动，客户端重新 `/next`
+  拿到新的稳定 `delivery_id` 后即可正常确认。
 - 删除数据库文件并重启会创建空库；测试命令始终使用临时目录，不会修改项目内的
   `data/broker.db`。

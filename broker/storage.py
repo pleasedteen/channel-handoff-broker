@@ -9,6 +9,13 @@ from typing import Any
 
 from .accounting import WriteMeter
 
+# Bumped when the persistent delivery identity / cursor contract changes.
+# Version 1 is the original positional ``dlv:<sub>:<position>`` scheme; version
+# 2 uses stable per-item delivery ids (``...:marker:<marker_id>`` /
+# ``...:event:<seq>``) while keeping ``ack_position`` as the ordinal cursor and
+# preserving every ``ack_log`` row written by older releases.
+SCHEMA_VERSION = 2
+
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
@@ -19,6 +26,7 @@ CREATE TABLE IF NOT EXISTS meta (
     value INTEGER NOT NULL
 );
 INSERT OR IGNORE INTO meta(key, value) VALUES ('commit_seq', 0);
+INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', 1);
 
 CREATE TABLE IF NOT EXISTS commit_log (
     seq INTEGER PRIMARY KEY,
@@ -85,6 +93,8 @@ CREATE TABLE IF NOT EXISTS ack_log (
     UNIQUE(subscription_id, position)
 );
 CREATE INDEX IF NOT EXISTS idx_ack_log_sub ON ack_log(subscription_id, position);
+CREATE INDEX IF NOT EXISTS idx_ack_log_sub_delivery
+    ON ack_log(subscription_id, delivery_id);
 """
 
 
@@ -113,7 +123,43 @@ class Store:
         # The schema script leaves journal mode in WAL for file databases.
         # Ensure the write connection has the same foreign-key setting.
         self._write.execute("PRAGMA foreign_keys=ON")
+        self._migrate()
         self._closed = False
+
+    def _meta_int(self, key: str, default: int = 0) -> int:
+        row = self._write.execute(
+            "SELECT value FROM meta WHERE key = ?", (key,)
+        ).fetchone()
+        return int(row["value"]) if row is not None else default
+
+    def _migrate(self) -> None:
+        """Upgrade an older database in place without losing ack progress.
+
+        The delivery cursor is the integer ``subscriptions.ack_position`` and
+        the per-position audit trail lives in ``ack_log``; both are untouched
+        by upgrades.  Older clients may still send legacy positional delivery
+        ids; those remain readable in ``ack_log`` for duplicate detection but
+        are never reinterpreted as the current stable item.
+        """
+        version = self._meta_int("schema_version", 1)
+        if version < 2:
+            # v1 -> v2: stable item identity for delivery ids and the
+            # delivery-id duplicate lookup index (created by SCHEMA above).
+            # No cursor or ack_log rewrite is needed: ack_position already
+            # stores how many stream positions were confirmed.
+            self._write.execute(
+                "INSERT INTO meta(key, value) VALUES ('schema_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (SCHEMA_VERSION,),
+            )
+            self._write.commit()
+        elif version > SCHEMA_VERSION:
+            # Opening a database written by a newer release is allowed; the
+            # broker only relies on the stable table shape below.
+            pass
+
+    def schema_version(self) -> int:
+        return self._meta_int("schema_version", 1)
 
     def read_conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=30.0, isolation_level=None)

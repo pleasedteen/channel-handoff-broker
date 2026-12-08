@@ -196,7 +196,7 @@ worker 会先逐项收到旧事件，然后才收到标记；在标记处理函�
 ```json
 {
   "delivery": {
-    "delivery_id": "dlv:sub_...:3",
+    "delivery_id": "dlv:sub_...:marker:mkr_...",
     "position": 3,
     "kind": "marker",
     "seq": 42,
@@ -210,8 +210,40 @@ worker 会先逐项收到旧事件，然后才收到标记；在标记处理函�
 }
 ```
 
+`delivery_id` 是与流项持久身份绑定的稳定标识，格式为
+`dlv:<subscription_id>:<item_ref>`：
+
+- 交接标记：`dlv:<sub>:marker:<marker_id>`；
+- 事件：`dlv:<sub>:event:<commit_seq>`。
+
+`position` 只是该项在“当前重建流”中的 1 基序号，用于展示和顺序核对；确认以
+`delivery_id` 的稳定身份为准。即使并发换范围导致两次重建中某个事件和某个标记
+曾落在相同的位置序号上，稳定 ID 也不会把两者混为一个确认对象。
+
 事件项还包含 `event_id`、`channel`、`event_type`、`headers`、`body`、
 `body_size`、`body_available` 等字段；二进制正文以 `body_base64` 返回。
+此外每个事件都携带它在提交时匹配到的历史范围：
+
+```json
+{
+  "kind": "event",
+  "delivery_id": "dlv:sub_...:event:41",
+  "position": 2,
+  "seq": 41,
+  "event_id": "evt_...",
+  "channel": "build",
+  "scope": {"channels": ["build"], "prefixes": []},
+  "scope_json": "{\"channels\":[\"build\"],\"prefixes\":[]}",
+  "matched_marker_id": "mkr_...",
+  "scope_revision": 1,
+  "scope_seq": 1
+}
+```
+
+值班程序处理某个事件时应使用该事件自带的 `scope`（即其提交时有效的规则），
+而不是订阅记录里的“当前最新范围”；标记项的 `scope` 则是该标记引入的新规则，
+worker 按交付顺序在标记处切换。这样即使重连后、领取前另一个客户端推进了游标，
+实际领到的事件仍按其对应历史范围处理。
 
 队列暂时为空时：
 
@@ -220,6 +252,8 @@ worker 会先逐项收到旧事件，然后才收到标记；在标记处理函�
 ```
 
 在当前项确认前重复调用 `/next`，会返回同一个当前项和同一个 `delivery_id`。
+同一请求内订阅游标行与流重建来自同一个 SQLite 快照，因此返回的交付项、位置和
+`ack_position` 对应同一个有效交付状态。
 
 ### `POST /v1/subscriptions/{id}/ack`
 
@@ -228,7 +262,7 @@ worker 会先逐项收到旧事件，然后才收到标记；在标记处理函�
 ```bash
 curl -sS -X POST http://127.0.0.1:18080/v1/subscriptions/sub_.../ack \
   -H 'Content-Type: application/json' \
-  -d '{"delivery_id":"dlv:sub_...:3"}'
+  -d '{"delivery_id":"dlv:sub_...:marker:mkr_..."}'
 ```
 
 成功：
@@ -239,16 +273,31 @@ curl -sS -X POST http://127.0.0.1:18080/v1/subscriptions/sub_.../ack \
   "duplicate": false,
   "subscription_id": "sub_...",
   "ack_position": 3,
-  "delivery_id": "dlv:sub_...:3"
+  "delivery_id": "dlv:sub_...:marker:mkr_...",
+  "item": {"position": 3, "kind": "marker", "seq": 42, "item_ref": "marker:mkr_..."}
 }
 ```
 
-如果请求的不是当前项，返回 `409 ack_not_current`，并在 `details.current_delivery_id`
-中给出当前应确认项；游标不会前进。重复确认已经确认过的 `delivery_id` 返回
-`duplicate: true`，不会重复推进。
+如果请求的不是当前项，返回 `409 ack_not_current`，并在 `details` 中给出
+`current_delivery_id`、`current_item_ref` 和 `ack_position`；游标不会前进。
+重复确认已经确认过的 `delivery_id` 返回 `duplicate: true`，不会重复推进。
 
 订阅者重连、worker 重启或代理重启后，`ack_position` 从 SQLite 恢复；下一次
-`/next` 仍返回首个未确认项。
+`/next` 仍返回首个未确认项。若确认事务已落盘但 HTTP 回包丢失，客户端重连后
+看到的就是推进后的游标，从首个未确认项继续；重放同一个已确认 `delivery_id`
+只会得到 `duplicate: true`。
+
+#### 旧库升级与旧位置式 ID
+
+旧版本的 `delivery_id` 是纯位置序号 `dlv:<sub>:<position>`。用新版代理打开旧
+SQLite 数据库时：
+
+- `subscriptions.ack_position` 与 `ack_log` 确认进度原样保留；
+- 重发 `ack_log` 中已存在的旧位置式 ID，仍返回 `duplicate: true`；
+- 对从未确认的旧位置式 ID 调用 `/ack`，返回 `409 ack_not_current`
+  （`details.legacy_positional_id=true`），游标不前进；
+- 重新调用 `/next` 会得到当前项的新稳定 `delivery_id`，按该 ID 确认即可正常
+  推进；`ack_log` 中旧行保留，新确认以稳定 ID 追加。
 
 ## 6. 本地正文清理
 
