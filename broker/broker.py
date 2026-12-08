@@ -133,9 +133,38 @@ class Broker:
             result.append(item)
         return result
 
-    @staticmethod
-    def subscription_dict(row: sqlite3.Row) -> dict[str, Any]:
+    def _scope_in_effect(
+        self, conn: sqlite3.Connection, sub_id: str, at_seq: int
+    ) -> dict[str, list[str]] | None:
+        row = conn.execute(
+            """
+            SELECT scope_json FROM scope_markers
+             WHERE subscription_id = ? AND seq <= ?
+             ORDER BY seq DESC
+             LIMIT 1
+            """,
+            (sub_id, at_seq),
+        ).fetchone()
+        if row is None:
+            return None
+        return parse_scope_json(row["scope_json"])
+
+    def subscription_dict(
+        self, conn: sqlite3.Connection, row: sqlite3.Row
+    ) -> dict[str, Any]:
         scope = parse_scope_json(row["current_scope_json"])
+        acked_item_seq = (
+            int(row["acked_item_seq"]) if row["acked_item_seq"] is not None else None
+        )
+        # Scope in effect at the durable ack cursor.  When nothing has been
+        # acknowledged yet this is the scope of the creation marker
+        # (``created_seq``); otherwise it is the latest handoff marker at or
+        # before the last acknowledged item.  A reconnecting worker must
+        # replay any older backlog under this scope and only adopt a newer
+        # scope when it consumes the next marker, never by reading the
+        # subscription's *current* (possibly already advanced) scope.
+        anchor_seq = acked_item_seq if acked_item_seq is not None else int(row["created_seq"])
+        scope_at_ack = self._scope_in_effect(conn, row["id"], anchor_seq) or scope
         return {
             "subscription_id": row["id"],
             "id": row["id"],
@@ -147,6 +176,8 @@ class Broker:
             "ack_position": int(row["ack_position"]),
             "acked_delivery_id": row["acked_delivery_id"],
             "acked_item_ref": row["acked_item_ref"],
+            "acked_item_seq": acked_item_seq,
+            "scope_at_ack": scope_at_ack,
             "status": row["status"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
@@ -182,7 +213,7 @@ class Broker:
                 raise NotFoundError(
                     f"subscription {sub_id!r} not found", code="subscription_not_found"
                 )
-            return self.subscription_dict(row)
+            return self.subscription_dict(conn, row)
         finally:
             conn.close()
 
@@ -197,7 +228,7 @@ class Broker:
                     f"subscription named {name!r} not found",
                     code="subscription_name_not_found",
                 )
-            return self.subscription_dict(row)
+            return self.subscription_dict(conn, row)
         finally:
             conn.close()
 
@@ -207,7 +238,7 @@ class Broker:
             rows = conn.execute(
                 "SELECT * FROM subscriptions ORDER BY created_seq ASC, id ASC"
             ).fetchall()
-            return [self.subscription_dict(row) for row in rows]
+            return [self.subscription_dict(conn, row) for row in rows]
         finally:
             conn.close()
 
@@ -611,8 +642,15 @@ class Broker:
         items.sort(key=lambda item: item["seq"])
         for position, item in enumerate(items, start=1):
             item["position"] = position
+            # Delivery ids are deterministic in (subscription, position) and
+            # therefore remain stable across process restarts and upgrades.
             item["delivery_id"] = f"dlv:{sub_id}:{position}"
         return items
+
+    @staticmethod
+    def _item_identity(item: dict[str, Any]) -> tuple[str, int, str]:
+        """The immutable identity a delivery id was minted for."""
+        return (item["kind"], int(item["seq"]), item["item_ref"])
 
     def next_delivery(
         self, sub_id: str, wait_seconds: float = 0.0
@@ -626,6 +664,8 @@ class Broker:
         deadline = time.monotonic() + wait
 
         while True:
+            # Cheap read-only probe first so long-polling an empty stream does
+            # not serialize with concurrent publishers/scope changes.
             conn = self.store.read_conn()
             try:
                 row = conn.execute(
@@ -638,22 +678,60 @@ class Broker:
                     )
                 items = self._build_stream(conn, row)
                 ack_position = int(row["ack_position"])
-                if ack_position < len(items):
-                    delivery = dict(items[ack_position])
-                    return {
-                        "delivery": delivery,
-                        "ack_position": ack_position,
-                        "next_position": ack_position + 1,
-                        "stream_length": len(items),
-                    }
+                has_item = ack_position < len(items)
+            finally:
+                conn.close()
+
+            if has_item:
+                # Atomically re-derive the current item and durably record the
+                # claim in one write transaction, so the item handed out and
+                # the ledger entry always reflect one consistent committed
+                # state even if a scope change or publish commits concurrently.
+                with self.write_transaction() as conn:
+                    row = conn.execute(
+                        "SELECT * FROM subscriptions WHERE id = ?", (sub_id,)
+                    ).fetchone()
+                    if row is None:
+                        raise NotFoundError(
+                            f"subscription {sub_id!r} not found",
+                            code="subscription_not_found",
+                        )
+                    items = self._build_stream(conn, row)
+                    ack_position = int(row["ack_position"])
+                    if ack_position >= len(items):
+                        # Another consumer acknowledged the item in the
+                        # meantime; fall through to the normal empty path.
+                        empty = {
+                            "delivery": None,
+                            "ack_position": ack_position,
+                            "next_position": ack_position + 1,
+                            "stream_length": len(items),
+                        }
+                    else:
+                        delivery = dict(items[ack_position])
+                        self.store.insert_delivery_claim(
+                            conn,
+                            sub_id=sub_id,
+                            delivery_id=delivery["delivery_id"],
+                            position=delivery["position"],
+                            item_kind=delivery["kind"],
+                            item_seq=int(delivery["seq"]),
+                            item_ref=delivery["item_ref"],
+                            claimed_at=utc_now_iso(),
+                        )
+                        return {
+                            "delivery": delivery,
+                            "ack_position": ack_position,
+                            "next_position": ack_position + 1,
+                            "stream_length": len(items),
+                        }
+            else:
                 empty = {
                     "delivery": None,
                     "ack_position": ack_position,
                     "next_position": ack_position + 1,
                     "stream_length": len(items),
                 }
-            finally:
-                conn.close()
 
             if wait <= 0 or time.monotonic() >= deadline:
                 return empty
@@ -680,8 +758,51 @@ class Broker:
             items = self._build_stream(conn, row)
             current = items[ack_position] if ack_position < len(items) else None
 
+            # Only the exact item that was actually handed out at a given
+            # position may advance that position's cursor.  The durable claim
+            # ledger is authoritative: if a claim exists for this delivery id
+            # it must point at the current cursor and its identity must still
+            # match.  For databases upgraded from before the ledger (no claim
+            # row) a deterministic delivery id that exactly describes the
+            # current item is accepted and the claim is backfilled, so
+            # previously working confirms keep working after an upgrade.
+            claim = self.store.get_delivery_claim(
+                conn, sub_id=sub_id, delivery_id=delivery_id
+            )
+            claimed_identity: tuple[str, int, str] | None = None
+            claim_position: int | None = None
+            if claim is not None:
+                claim_position = int(claim["position"])
+                claimed_identity = (
+                    claim["item_kind"],
+                    int(claim["item_seq"]),
+                    claim["item_ref"],
+                )
+
+            can_advance = False
             if current is not None and delivery_id == current["delivery_id"]:
+                current_identity = self._item_identity(current)
+                if claimed_identity is None:
+                    can_advance = True
+                elif (
+                    claim_position == int(current["position"])
+                    and claimed_identity == current_identity
+                ):
+                    can_advance = True
+
+            if can_advance:
                 new_position = ack_position + 1
+                if claimed_identity is None:
+                    self.store.insert_delivery_claim(
+                        conn,
+                        sub_id=sub_id,
+                        delivery_id=delivery_id,
+                        position=current["position"],
+                        item_kind=current["kind"],
+                        item_seq=int(current["seq"]),
+                        item_ref=current["item_ref"],
+                        claimed_at=acked_at,
+                    )
                 updated = self.store.update_ack_cursor(
                     conn,
                     sub_id=sub_id,
@@ -689,6 +810,7 @@ class Broker:
                     new_position=new_position,
                     delivery_id=delivery_id,
                     item_ref=current["item_ref"],
+                    acked_item_seq=int(current["seq"]),
                     acked_at=acked_at,
                 )
                 if updated != 1:
@@ -740,15 +862,20 @@ class Broker:
                     "acked_at": acked_at,
                 }
 
+            # The claim ledger may hold a same-position id whose underlying
+            # item no longer matches because a concurrent scope change inserted
+            # an item, shifting what sits at that position.  Such a claim is
+            # not the current item and must be claimed again.
             current_delivery_id = current["delivery_id"] if current is not None else None
             raise ConflictError(
                 "The requested delivery is not the current unacknowledged item; "
-                "acknowledge the current item before claiming the next one.",
+                "claim it again with /next before acknowledging.",
                 code="ack_not_current",
                 details={
                     "requested_delivery_id": delivery_id,
                     "current_delivery_id": current_delivery_id,
                     "ack_position": ack_position,
+                    "claim_position": claim_position,
                 },
             )
 

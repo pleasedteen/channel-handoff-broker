@@ -131,6 +131,8 @@ curl -sS -X POST http://127.0.0.1:18080/v1/subscriptions \
 - `created_seq`：创建事务的全局提交序号；
 - `marker_id`：创建交接标记 ID；
 - `ack_position`：已连续确认的流项数量，初始为 `0`；
+- `acked_item_seq`：最后确认项的全局提交序号（尚无确认时为 `null`）；
+- `scope_at_ack`：最后确认项处生效的订阅范围（尚无确认时为创建标记的范围）；
 - `commit_seq`、`logical_write_bytes`。
 
 创建标记是该订阅交付流的第 1 项。新订阅只接收 `created_seq` 之后提交且符合
@@ -219,7 +221,14 @@ worker 会先逐项收到旧事件，然后才收到标记；在标记处理函�
 {"delivery": null, "ack_position": 5, "next_position": 6, "stream_length": 5}
 ```
 
-在当前项确认前重复调用 `/next`，会返回同一个当前项和同一个 `delivery_id`。
+在当前项确认前重复调用 `/next`，会返回同一个当前项和同一个 `delivery_id`。领取时
+服务端在同一提交状态下派生当前项，并在 `delivery_claims` 中持久记录“该
+`delivery_id` 实际对应的事件或标记”，因此即使领取与范围变更/发布并发，返回的
+事件也与其提交时的有效范围一致。
+
+`GET /v1/subscriptions/{id}` 同时返回 `scope_at_ack`：最后一次确认项处生效的
+范围。重连的 worker 应据此处理旧积压，并在下一条 `marker` 处切换，而不是读取
+可能已经推进的 `scope`。
 
 ### `POST /v1/subscriptions/{id}/ack`
 
@@ -243,12 +252,20 @@ curl -sS -X POST http://127.0.0.1:18080/v1/subscriptions/sub_.../ack \
 }
 ```
 
-如果请求的不是当前项，返回 `409 ack_not_current`，并在 `details.current_delivery_id`
-中给出当前应确认项；游标不会前进。重复确认已经确认过的 `delivery_id` 返回
-`duplicate: true`，不会重复推进。
+确认只推进**实际通过 `/next` 领取到**的那个事件或标记：服务端以持久领取账本
+（`delivery_claims`）为准，校验该 `delivery_id` 对应的项的类别、提交序号与引用
+是否仍是游标处的当前项。
+
+- 请求的不是当前项：返回 `409 ack_not_current`，`details.current_delivery_id`
+  给出当前应确认项，游标不前进。
+- 该位置的项因并发范围变更被挤开（当前项已变成别的项）：返回
+  `ack_not_current`；未确认项可重新 `/next` 领取后再确认。
+- 重复确认已经确认过的 `delivery_id`：返回 `duplicate: true`，不重复推进。
+- 确认回包丢失：若服务端已提交，可重放该 `delivery_id` 得到 `duplicate: true`；
+  若未提交，该项仍是当前项，可重新领取后确认。
 
 订阅者重连、worker 重启或代理重启后，`ack_position` 从 SQLite 恢复；下一次
-`/next` 仍返回首个未确认项。
+`/next` 仍返回首个未确认项，且沿用相同的确定性 `delivery_id`。
 
 ## 6. 本地正文清理
 

@@ -29,7 +29,23 @@ python3 scripts/self_test.py
 python3 -I scripts/self_test.py
 ```
 
-该命令会自动：
+另有专门复现并发领取与重连交接的自检命令：
+
+```bash
+python3 scripts/reconnect_race_test.py
+```
+
+它会并发交错领取、范围变更与发布，验证：
+
+- 领取总是返回同一个提交状态和事件提交时的有效范围，确认只推进当前领取的
+  事件或交接标记；
+- 重连后按最后确认的范围（`scope_at_ack`）处理旧积压，遇到下一条标记才切换；
+- 确认回包丢失时按实际提交结果恢复：未提交的标记/事件可重领，已提交的确认可
+  重复确认；
+- 升级（旧库迁移出 `acked_item_seq` 列和 `delivery_claims` 表）与代理重启后，
+  已有订阅、交付 ID 和持久游标继续可用。
+
+自检 `scripts/self_test.py` 该命令会自动：
 
 1. 启动两个真实的 HTTP broker 子进程（临时端口、临时 SQLite 目录）；
 2. 并发发布 `data/simulated_events.jsonl` 中的 19 条模拟事件；
@@ -43,6 +59,7 @@ python3 -I scripts/self_test.py
 
 ```text
 [selftest] ALL CHECKS PASSED: 65 checks in about 1.0–2.0s
+[reconnect-race] ALL CHECKS PASSED: 51 checks in about 0.3s
 ```
 
 远低于 80 秒限制；不需要安装依赖，因此没有依赖安装时间。脚本退出码为 `0`
@@ -70,6 +87,7 @@ python3 -I scripts/self_test.py
 │   └── cli.py                      # serve/publish-file/worker/cleanup/log
 └── scripts
     ├── self_test.py                # 80 秒内完成的端到端测试
+    ├── reconnect_race_test.py      # 并发领取与重连交接专项自检
     ├── publish_simulated.py        # 发布随项目附带的模拟数据
     └── duty_worker.py              # 启动值班 worker 的便捷入口
 ```
@@ -146,11 +164,17 @@ python3 scripts/duty_worker.py --name duty-release --channels release
 
 worker 的处理顺序是：
 
-1. `/next` 领取当前项；
+1. `/next` 领取当前项；服务端在同一提交状态下返回该项及其提交时的有效范围，
+   并持久记录本次领取（`delivery_claims`）；
 2. 如果是 `marker`，打印 `HANDOFF` 并把本地处理规则切换为标记中的新范围；
 3. 如果是 `event`，打印频道、序号、事件 ID 和正文；
-4. 处理成功后用返回的精确 `delivery_id` 调用 `/ack`；
+4. 处理成功后用返回的精确 `delivery_id` 调用 `/ack`；服务端只接受实际领取到的
+   那个事件或标记；
 5. 只有确认当前项后，下一轮才会领取下一项。
+
+重连时 worker 不会直接采用订阅的“当前范围”，而是采用最后确认项处的有效范围
+（接口返回的 `scope_at_ack`）：范围变更发生在离线期间时，旧范围积压先按旧规则
+处理，直到消费到下一条交接标记才切换。
 
 只想运行固定数量的交付项（例如演示）可加 `--max-items 2`：
 
@@ -257,10 +281,17 @@ while True:
 
 ## 故障与恢复
 
-- 代理进程重启：SQLite 已提交数据和确认游标保留；worker 会自动重连。
+- 代理进程重启：SQLite 已提交数据和确认游标保留；worker 会自动重连。交付 ID
+  按 `(订阅, 流位置)` 确定性生成，重启后同一未确认项沿用同一 ID。
 - worker 进程重启：使用相同 `--name` 复用订阅；若使用生成的 `subscription_id`，
-  也可显式传入对应 API。
+  也可显式传入对应 API。重连后从首个未确认项继续，并按最后确认的范围处理积压。
 - 网络超时但服务端可能已处理：重新调用 `/next` 会得到同一当前项；对已确认的
-  `delivery_id` 重复 `/ack` 返回 `duplicate: true`，不会跳项。
+  `delivery_id` 重复 `/ack` 返回 `duplicate: true`，不会跳项。若确认回包丢失而
+  服务端其实已提交，worker 会读取持久游标、按实际提交结果恢复，不重复处理。
+- 领取后、确认前若并发发生了范围变更或发布：领取到的项与其提交状态一致；确认
+  只推进实际领取到的当前项。若该位置的项已被插到前面的新标记挤开，旧
+  `delivery_id` 会返回 `ack_not_current`，未确认项仍可重新领取后再确认。
+- 升级：旧库会在启动时原地补齐 `acked_item_seq` 列和 `delivery_claims` 表；既有
+  订阅、确定性交付 ID 与游标继续可用。
 - 删除数据库文件并重启会创建空库；测试命令始终使用临时目录，不会修改项目内的
   `data/broker.db`。

@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     ack_position INTEGER NOT NULL DEFAULT 0,
     acked_delivery_id TEXT,
     acked_item_ref TEXT,
+    acked_item_seq INTEGER,
     status TEXT NOT NULL DEFAULT 'active',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -85,6 +86,25 @@ CREATE TABLE IF NOT EXISTS ack_log (
     UNIQUE(subscription_id, position)
 );
 CREATE INDEX IF NOT EXISTS idx_ack_log_sub ON ack_log(subscription_id, position);
+
+-- Durable ledger of delivery ids actually handed to a subscriber.  A claim is
+-- captured atomically together with the stream position it was derived from,
+-- and /ack only advances the cursor when the claimed item identity still
+-- matches the item derived at the same cursor.  Existing databases created
+-- before this table simply start with an empty ledger; deterministic delivery
+-- ids remain valid after an upgrade/restart (see Broker.acknowledge).
+CREATE TABLE IF NOT EXISTS delivery_claims (
+    subscription_id TEXT NOT NULL,
+    delivery_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    item_kind TEXT NOT NULL,
+    item_seq INTEGER NOT NULL,
+    item_ref TEXT NOT NULL,
+    claimed_at TEXT NOT NULL,
+    PRIMARY KEY(subscription_id, delivery_id)
+);
+CREATE INDEX IF NOT EXISTS idx_delivery_claims_sub_pos
+    ON delivery_claims(subscription_id, position);
 """
 
 
@@ -110,10 +130,46 @@ class Store:
         self._write.row_factory = sqlite3.Row
         self._write.execute("PRAGMA busy_timeout=30000")
         self._write.executescript(SCHEMA)
+        # Bring pre-existing databases (created before delivery ledgers /
+        # acked_item_seq existed) up to the current column set.  CREATE TABLE
+        # IF NOT EXISTS never adds columns, so migrate explicitly.
+        self._migrate_columns(self._write)
         # The schema script leaves journal mode in WAL for file databases.
         # Ensure the write connection has the same foreign-key setting.
         self._write.execute("PRAGMA foreign_keys=ON")
         self._closed = False
+
+    @staticmethod
+    def _migrate_columns(conn: sqlite3.Connection) -> None:
+        """Add columns introduced after the initial schema, if missing."""
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='subscriptions'"
+        ).fetchone()
+        if row is not None:
+            columns = {
+                info[1] for info in conn.execute("PRAGMA table_info(subscriptions)")
+            }
+            if "acked_item_seq" not in columns:
+                conn.execute(
+                    "ALTER TABLE subscriptions ADD COLUMN acked_item_seq INTEGER"
+                )
+                # Backfill from the durable ack log so pre-upgrade subscriptions
+                # retain the scope in effect at their last acknowledged item.
+                # ``ack_position`` equals the count of acked items and
+                # ``ack_log.position`` is 1-based, so the row at ack_position is
+                # the most recently confirmed item.
+                conn.execute(
+                    """
+                    UPDATE subscriptions
+                       SET acked_item_seq = (
+                           SELECT a.item_seq FROM ack_log AS a
+                            WHERE a.subscription_id = subscriptions.id
+                              AND a.position = subscriptions.ack_position
+                       )
+                     WHERE acked_item_seq IS NULL
+                       AND ack_position > 0
+                    """
+                )
 
     def read_conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=30.0, isolation_level=None)
@@ -198,6 +254,7 @@ class Store:
             "subscriptions.ack_position": 0,
             "subscriptions.acked_delivery_id": None,
             "subscriptions.acked_item_ref": None,
+            "subscriptions.acked_item_seq": None,
             "subscriptions.status": "active",
             "subscriptions.created_at": created_at,
             "subscriptions.updated_at": created_at,
@@ -208,9 +265,9 @@ class Store:
             """
             INSERT INTO subscriptions(
                 id, name, current_scope_json, current_revision, created_seq,
-                ack_position, acked_delivery_id, acked_item_ref, status,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ack_position, acked_delivery_id, acked_item_ref, acked_item_seq,
+                status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             tuple(values.values()),
         )
@@ -325,6 +382,7 @@ class Store:
         delivery_id: str,
         item_ref: str,
         acked_at: str,
+        acked_item_seq: int | None = None,
     ) -> int:
         cur = conn.execute(
             """
@@ -332,10 +390,19 @@ class Store:
                SET ack_position = ?,
                    acked_delivery_id = ?,
                    acked_item_ref = ?,
+                   acked_item_seq = ?,
                    updated_at = ?
              WHERE id = ? AND ack_position = ?
             """,
-            (new_position, delivery_id, item_ref, acked_at, sub_id, old_position),
+            (
+                new_position,
+                delivery_id,
+                item_ref,
+                acked_item_seq,
+                acked_at,
+                sub_id,
+                old_position,
+            ),
         )
         return cur.rowcount
 
@@ -368,6 +435,87 @@ class Store:
                 acked_at,
             ),
         )
+
+    def insert_delivery_claim(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        sub_id: str,
+        delivery_id: str,
+        position: int,
+        item_kind: str,
+        item_seq: int,
+        item_ref: str,
+        claimed_at: str,
+    ) -> None:
+        existing = conn.execute(
+            """
+            SELECT position, item_kind, item_seq, item_ref
+              FROM delivery_claims
+             WHERE subscription_id = ? AND delivery_id = ?
+            """,
+            (sub_id, delivery_id),
+        ).fetchone()
+        if existing is not None:
+            unchanged = (
+                int(existing["position"]) == position
+                and existing["item_kind"] == item_kind
+                and int(existing["item_seq"]) == item_seq
+                and existing["item_ref"] == item_ref
+            )
+            if unchanged:
+                return
+            # The same (position-derived) delivery id can legitimately refer to
+            # a different item after a concurrent scope change inserted an item
+            # earlier in the stream.  Re-claiming refreshes the ledger so the
+            # newly handed-out item can be acknowledged; an uncommitted claim
+            # is always re-claimable.
+            conn.execute(
+                """
+                UPDATE delivery_claims
+                   SET position = ?, item_kind = ?, item_seq = ?,
+                       item_ref = ?, claimed_at = ?
+                 WHERE subscription_id = ? AND delivery_id = ?
+                """,
+                (
+                    position,
+                    item_kind,
+                    item_seq,
+                    item_ref,
+                    claimed_at,
+                    sub_id,
+                    delivery_id,
+                ),
+            )
+            return
+        conn.execute(
+            """
+            INSERT INTO delivery_claims(
+                subscription_id, delivery_id, position, item_kind,
+                item_seq, item_ref, claimed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                sub_id,
+                delivery_id,
+                position,
+                item_kind,
+                item_seq,
+                item_ref,
+                claimed_at,
+            ),
+        )
+
+    def get_delivery_claim(
+        self, conn: sqlite3.Connection, *, sub_id: str, delivery_id: str
+    ) -> sqlite3.Row | None:
+        return conn.execute(
+            """
+            SELECT * FROM delivery_claims
+             WHERE subscription_id = ? AND delivery_id = ?
+            """,
+            (sub_id, delivery_id),
+        ).fetchone()
 
     def reclaim_event_bodies(
         self,
