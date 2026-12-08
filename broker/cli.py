@@ -141,13 +141,36 @@ def cmd_worker(args: argparse.Namespace) -> int:
 
 def cmd_cleanup(args: argparse.Namespace) -> int:
     client = BrokerClient(args.url, timeout=args.timeout)
+    if args.round_id is None and args.create_round:
+        round_info = client.create_cleanup_round()
+        args.round_id = round_info["round_id"]
+        print(
+            f"[cleanup] created round={args.round_id} "
+            f"targets={round_info['target_count']} "
+            f"target_bytes={round_info['target_bytes']} "
+            f"write_bytes={round_info['logical_write_bytes']}",
+            file=sys.stderr,
+            flush=True,
+        )
     result = client.cleanup(
         dry_run=args.dry_run,
         batch_size=args.batch_size,
         max_batches=args.max_batches,
         batch_delay_seconds=args.batch_delay,
+        round_id=args.round_id,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_cleanup_round(args: argparse.Namespace) -> int:
+    client = BrokerClient(args.url, timeout=args.timeout)
+    if args.round_id is None:
+        result = client.list_cleanup_rounds()
+        print(json.dumps({"rounds": result}, ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        result = client.get_cleanup_round(args.round_id)
+        print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
     return 0
 
 
@@ -198,14 +221,32 @@ def build_parser() -> argparse.ArgumentParser:
     worker_parser.add_argument("--timeout", type=float, default=30.0)
     worker_parser.set_defaults(func=cmd_worker)
 
-    cleanup_parser = subparsers.add_parser("cleanup", help="delete unreferenced event bodies")
+    cleanup_parser = subparsers.add_parser("cleanup", help="delete unreferenced event bodies by round")
     cleanup_parser.add_argument("--url", default="http://127.0.0.1:18080")
     cleanup_parser.add_argument("--dry-run", action="store_true")
     cleanup_parser.add_argument("--batch-size", type=int, default=200)
     cleanup_parser.add_argument("--max-batches", type=int, default=0, help="0 = all batches")
     cleanup_parser.add_argument("--batch-delay", type=float, default=0.0)
+    cleanup_parser.add_argument(
+        "--round-id",
+        default=None,
+        help="continue an existing cleanup round; default creates a fresh round",
+    )
+    cleanup_parser.add_argument(
+        "--create-round",
+        action="store_true",
+        help="create a round first, then continue it (prints the round id)",
+    )
     cleanup_parser.add_argument("--timeout", type=float, default=60.0)
     cleanup_parser.set_defaults(func=cmd_cleanup)
+
+    round_parser = subparsers.add_parser(
+        "cleanup-round", help="show cleanup round progress (no round id lists all)"
+    )
+    round_parser.add_argument("--url", default="http://127.0.0.1:18080")
+    round_parser.add_argument("--round-id", default=None)
+    round_parser.add_argument("--timeout", type=float, default=30.0)
+    round_parser.set_defaults(func=cmd_cleanup_round)
 
     log_parser = subparsers.add_parser("commit-log", help="show durable commit sequence")
     log_parser.add_argument("--url", default="http://127.0.0.1:18080")

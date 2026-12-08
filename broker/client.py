@@ -158,17 +158,44 @@ class BrokerClient:
         batch_size: int = 200,
         max_batches: int = 0,
         batch_delay_seconds: float = 0.0,
+        round_id: str | None = None,
     ) -> dict[str, Any]:
-        return self._request(
-            "POST",
-            "/v1/admin/cleanup",
-            {
-                "dry_run": dry_run,
-                "batch_size": batch_size,
-                "max_batches": max_batches,
-                "batch_delay_seconds": batch_delay_seconds,
-            },
-        )
+        body: dict[str, Any] = {
+            "dry_run": dry_run,
+            "batch_size": batch_size,
+            "max_batches": max_batches,
+            "batch_delay_seconds": batch_delay_seconds,
+        }
+        if round_id is not None:
+            body["round_id"] = round_id
+        return self._request("POST", "/v1/admin/cleanup", body)
 
     def cleanup_report(self) -> dict[str, Any]:
         return self._request("GET", "/v1/admin/cleanup")
+
+    def create_cleanup_round(self) -> dict[str, Any]:
+        return self._request("POST", "/v1/admin/cleanup/rounds", {})
+
+    def get_cleanup_round(self, round_id: str) -> dict[str, Any]:
+        return self._request(
+            "GET",
+            f"/v1/admin/cleanup/rounds/{urllib.parse.quote(round_id, safe='')}",
+        )
+
+    def list_cleanup_rounds(self) -> list[dict[str, Any]]:
+        return self._request("GET", "/v1/admin/cleanup/rounds")["rounds"]
+
+    def run_cleanup_round(
+        self,
+        round_id: str,
+        *,
+        batch_size: int = 200,
+        max_batches: int = 0,
+        batch_delay_seconds: float = 0.0,
+    ) -> dict[str, Any]:
+        return self.cleanup(
+            batch_size=batch_size,
+            max_batches=max_batches,
+            batch_delay_seconds=batch_delay_seconds,
+            round_id=round_id,
+        )

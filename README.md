@@ -9,8 +9,11 @@
 - 事件和标记按全局提交顺序逐项交付，先处理旧范围积压，再在标记处切换规则；
 - 严格逐项确认：只能确认当前交付项，确认后才能领取下一项；
 - 订阅者重连或代理重启后，从 SQLite 中记录的首个未确认项继续；
-- 本地分批清理无人需要的事件正文，离线订阅待处理正文保留；
-- 发布事务只写固定数量的状态字段，逻辑写入字节数与匹配订阅数无关；
+- 按轮（round）清理无人需要的事件正文：轮启动时冻结目标，逐批报告本轮删掉、
+  别轮先删、还待处理的条数与正文字节数，停机重启后续跑同一轮，离线订阅待处理
+  正文保留；
+- 发布事务只写固定数量的状态字段，逻辑写入字节数与匹配订阅数无关；轮启动写入
+  量与候选正文大小无关；
 - 附带 19 条本地模拟发布数据、订阅配置、HTTP 接口文档和 80 秒内可跑完的自检命令。
 
 详细接口见 [`docs/API.md`](docs/API.md)。
@@ -36,13 +39,15 @@ python3 -I scripts/self_test.py
 3. 启动真实 CLI 值班 worker，验证标记、事件和确认；
 4. 构造旧范围积压、范围变更标记、错误确认、代理重启和断点续传；
 5. 验证重启前后 `commit_seq`/提交日志可比较；
-6. 验证分批清理、离线正文保留，以及清理期间独立客户端发布和确认；
-7. 用 1/32/64 个匹配订阅测量发布逻辑写入字节上界。
+6. 验证按轮清理：目标冻结、两轮重叠的“别轮先删”计数、批次提交后停机重启续跑、
+   清理期间独立客户端发布和确认、离线正文与事件元数据保留；
+7. 用 1/32/64 个匹配订阅测量发布逻辑写入字节上界，并核验轮启动写入量与候选正文
+   大小无关。
 
 当前环境实测（连续多次运行）：
 
 ```text
-[selftest] ALL CHECKS PASSED: 65 checks in about 1.0–2.0s
+[selftest] ALL CHECKS PASSED: 87 checks in about 0.8–1.0s
 ```
 
 远低于 80 秒限制；不需要安装依赖，因此没有依赖安装时间。脚本退出码为 `0`
@@ -186,30 +191,57 @@ python3 -m broker.cli commit-log --url http://127.0.0.1:18080 --limit 200
 
 重启代理后再次查询，旧记录的 `seq/kind/ref` 不变，新提交序号继续递增。
 
-## 清理事件正文
+## 清理事件正文（按轮）
 
-先预览可回收内容：
+清理以**轮**为单位。先预览当前全局可回收情况（不创建轮、不删除）：
 
 ```bash
 python3 -m broker.cli cleanup --url http://127.0.0.1:18080 --dry-run
 ```
 
-执行完整分批清理：
+创建一轮并只跑一个小批次，制造“已提交一批、轮仍在进行”的状态。轮 id 打印到
+stderr，完整 JSON 结果在 stdout：
 
 ```bash
-python3 -m broker.cli cleanup --url http://127.0.0.1:18080 --batch-size 100
+python3 -m broker.cli cleanup --url http://127.0.0.1:18080 \
+  --create-round --batch-size 3 --max-batches 1
 ```
 
-只删除一个小批次，制造“已删掉部分正文、仍有待回收正文”的状态：
+也可以直接用 HTTP 接口创建轮，再按 `round_id` 续跑：
 
 ```bash
+# 创建一轮，冻结目标集合
+curl -sS -X POST http://127.0.0.1:18080/v1/admin/cleanup/rounds | python3 -m json.tool
+
+# 在该轮上跑批次（可多次调用，直到 status=completed）
 curl -sS -X POST http://127.0.0.1:18080/v1/admin/cleanup \
   -H 'Content-Type: application/json' \
-  -d '{"batch_size":3,"max_batches":1}' | python3 -m json.tool
+  -d '{"round_id":"rnd_...","batch_size":3,"max_batches":1}' | python3 -m json.tool
+
+# 查询单轮进度（三类计数与字节数）
+curl -sS http://127.0.0.1:18080/v1/admin/cleanup/rounds/rnd_... | python3 -m json.tool
 ```
 
-清理会保留任何订阅尚未确认流项所需的正文；从未连接的离线订阅也不例外。每个
-批次是独立短事务，因此清理过程中其他客户端仍可发布和确认。
+每轮只处理**轮启动时已可回收且正文仍在**的事件，目标集合在创建时冻结，轮后新
+提交的事件不会进入该轮。轮进度把固定目标分成三部分并各自报告条数和正文字节数：
+
+- `round_deleted_*`：本轮自己删掉的；
+- `other_round_deleted_*`：被另一轮先删掉、本轮不重计的；
+- `pending_*`：还待处理的；
+- `partition_consistent=true` 表示三者之和恰好等于目标总量。
+
+每个批次是独立短事务，代理在批次提交后停机，重启后用同一个 `round_id` 继续即可
+恢复原轮；已提交的删除不会重计，对已完成轮再次调用是幂等的。清理会保留任何订阅
+尚未确认流项所需的正文，从未连接的离线订阅也不例外；批次之间其他客户端仍可发布
+和确认，交付顺序与确认游标不变。事件元数据和提交序号始终保留，只把 `events.body`
+置空。
+
+查看所有轮或单轮进度：
+
+```bash
+python3 -m broker.cli cleanup-round --url http://127.0.0.1:18080
+python3 -m broker.cli cleanup-round --url http://127.0.0.1:18080 --round-id rnd_...
+```
 
 ## 写入字节上界的设计
 
@@ -227,6 +259,11 @@ curl -sS -X POST http://127.0.0.1:18080/v1/admin/cleanup \
 长度。发布响应中的 `logical_write_bytes` 和 `write_accounting.field_bytes_breakdown`
 就是该次请求的累计值。自检在同一固定正文下比较 1、32、64 个匹配订阅，三者
 测得相同字节数（示例环境为正文 532 字节、总写入 663 字节）。
+
+清理轮的启动写入同样有界：建轮事务只写一行轮元数据、每个现存订阅一行 ack 快照，
+以及每个目标一行定宽整数（事件 `seq` 和轮启动时记录的 `body_size`，**不含正文
+字节**）。因此轮启动写入量与候选正文大小无关——目标数相同时，128 字节与 4096
+字节正文测得相同的 `logical_write_bytes`，每个目标只是固定的整数开销。
 
 ## 编程客户端示例
 

@@ -754,7 +754,17 @@ class Broker:
 
     # -------------------------------------------------------------- cleanup
 
-    def _needed_event_seqs(self, conn: sqlite3.Connection) -> set[int]:
+    def _needed_event_seqs(
+        self,
+        conn: sqlite3.Connection,
+        ack_overrides: dict[str, int] | None = None,
+    ) -> set[int]:
+        """Event seqs still needed by some subscription's unacked stream.
+
+        When ``ack_overrides`` maps a subscription id to an ack position, that
+        snapshot position is used instead of the live cursor.  Round creation
+        uses this to freeze the reclaimability decision at round start.
+        """
         needed: set[int] = set()
         sub_rows = conn.execute("SELECT id FROM subscriptions").fetchall()
         for summary in sub_rows:
@@ -764,15 +774,17 @@ class Broker:
             if row is None:
                 continue
             items = self._build_stream(conn, row)
-            ack_position = int(row["ack_position"])
+            ack_position = (
+                int(ack_overrides[row["id"]])
+                if ack_overrides is not None and row["id"] in ack_overrides
+                else int(row["ack_position"])
+            )
             for item in items:
                 if item["kind"] == "event" and int(item["position"]) > ack_position:
                     needed.add(int(item["seq"]))
         return needed
 
-    def _reclaim_candidates(
-        self, limit: int | None = None
-    ) -> tuple[list[tuple[int, int]], set[int]]:
+    def _reclaim_candidates(self) -> tuple[list[tuple[int, int]], set[int]]:
         conn = self.store.read_conn()
         try:
             needed = self._needed_event_seqs(conn)
@@ -785,8 +797,6 @@ class Broker:
                 for row in rows
                 if int(row["seq"]) not in needed
             ]
-            if limit is not None:
-                eligible = eligible[: max(0, int(limit))]
             return eligible, needed
         finally:
             conn.close()
@@ -823,6 +833,11 @@ class Broker:
             else:
                 needed_count = 0
                 needed_bytes = 0
+            active_rounds = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM cleanup_rounds WHERE status = 'active'"
+                ).fetchone()[0]
+            )
             return {
                 "total_events": int(totals["total_events"] or 0),
                 "stored_bodies": int(totals["stored_bodies"] or 0),
@@ -832,41 +847,262 @@ class Broker:
                 "reclaimable_remaining_bytes": sum(size for _, size in eligible),
                 "retained_needed_bodies": needed_count,
                 "retained_needed_bytes": needed_bytes,
+                "active_rounds": active_rounds,
             }
         finally:
             conn.close()
 
-    def _delete_reclaim_batch(self, batch_size: int) -> dict[str, int]:
-        candidates, _ = self._reclaim_candidates(limit=batch_size)
-        seq_list = [seq for seq, _ in candidates]
-        if not seq_list:
-            return {"deleted_bodies": 0, "deleted_bytes": 0}
+    # --------------------------------------------------------- cleanup rounds
 
-        reclaimed_at = utc_now_iso()
+    def _round_target_rows(
+        self, conn: sqlite3.Connection, round_row: sqlite3.Row
+    ) -> list[sqlite3.Row]:
+        """Return the round's durable, frozen target set.
+
+        The target set is computed once at round creation (events that had
+        their body stored, were at or below the high-water commit seq, and were
+        not needed by any subscription's unacked stream under the round-start
+        ack snapshots) and persisted as seq-only rows.  Reading it back makes
+        the scope immutable across later deletions, overlapping rounds and
+        broker restarts.
+        """
+        return self.store.get_round_targets(conn, round_row["id"])
+
+    def _round_progress(
+        self, conn: sqlite3.Connection, round_row: sqlite3.Row
+    ) -> dict[str, Any]:
+        target_rows = self._round_target_rows(conn, round_row)
+        target_count = len(target_rows)
+        target_bytes = sum(int(row["body_size"]) for row in target_rows)
+        cursor = int(round_row["cursor_seq"])
+        high_water = int(round_row["target_high_water_seq"])
+
+        # The frozen target set is partitioned by the durable cursor into a
+        # scanned prefix and a pending suffix.  Within the scanned prefix, the
+        # cumulative round deletes are durable; everything else in that prefix
+        # was removed by another overlapping round.  This stays correct after
+        # restart because it never re-reads the current body_deleted flag.
+        scanned = [row for row in target_rows if int(row["seq"]) <= cursor]
+        pending = [row for row in target_rows if int(row["seq"]) > cursor]
+
+        deleted_count = int(round_row["deleted_count"])
+        deleted_bytes = int(round_row["deleted_bytes"])
+        scanned_bytes = sum(int(row["body_size"]) for row in scanned)
+        other_count = len(scanned) - deleted_count
+        other_bytes = scanned_bytes - deleted_bytes
+
+        pending_count = len(pending)
+        pending_bytes = sum(int(row["body_size"]) for row in pending)
+
+        partition_consistent = (
+            deleted_count >= 0
+            and other_count >= 0
+            and deleted_count + other_count + pending_count == target_count
+            and deleted_bytes + other_bytes + pending_bytes == target_bytes
+        )
+        return {
+            "round_id": round_row["id"],
+            "status": round_row["status"],
+            "target_high_water_seq": high_water,
+            "cursor_seq": cursor,
+            "batches_run": int(round_row["batches_run"]),
+            "target_count": target_count,
+            "target_bytes": target_bytes,
+            "round_deleted_count": deleted_count,
+            "round_deleted_bytes": deleted_bytes,
+            "other_round_deleted_count": other_count,
+            "other_round_deleted_bytes": other_bytes,
+            "pending_count": pending_count,
+            "pending_bytes": pending_bytes,
+            "partition_consistent": partition_consistent,
+            "created_at": round_row["created_at"],
+            "updated_at": round_row["updated_at"],
+            "completed_at": round_row["completed_at"],
+        }
+
+    def create_cleanup_round(self) -> dict[str, Any]:
+        """Freeze a new cleanup round's target set at the current instant.
+
+        Round-start writes are one round row plus one short snapshot row per
+        existing subscription.  Neither scales with the number of candidate
+        bodies, so the pre-first-batch logical write bound is independent of
+        the candidate body count.
+        """
+        meter = WriteMeter()
+        now = utc_now_iso()
+        round_id = new_id("rnd")
         with self.write_transaction() as conn:
-            placeholders = ",".join("?" for _ in seq_list)
-            rows = conn.execute(
-                f"""
-                SELECT seq, body_size FROM events
-                 WHERE seq IN ({placeholders})
-                   AND body_deleted = 0 AND body IS NOT NULL
-                """,
-                tuple(seq_list),
+            high_water_row = conn.execute(
+                "SELECT value FROM meta WHERE key = 'commit_seq'"
+            ).fetchone()
+            high_water = int(high_water_row["value"]) if high_water_row else 0
+
+            sub_rows = conn.execute(
+                "SELECT id, ack_position, created_seq FROM subscriptions ORDER BY id ASC"
             ).fetchall()
-            actual_seqs = [int(row["seq"]) for row in rows]
-            deleted_bytes = sum(int(row["body_size"]) for row in rows)
-            deleted_count = self.store.reclaim_event_bodies(
-                conn, seq_list=actual_seqs, reclaimed_at=reclaimed_at
+            ack_overrides = {
+                str(row["id"]): int(row["ack_position"]) for row in sub_rows
+            }
+            needed_at_start = self._needed_event_seqs(conn, ack_overrides=ack_overrides)
+            candidate_rows = conn.execute(
+                "SELECT seq, body_size FROM events "
+                "WHERE body_deleted = 0 AND body IS NOT NULL AND seq <= ? "
+                "ORDER BY seq ASC",
+                (high_water,),
+            ).fetchall()
+            target_rows = [
+                row
+                for row in candidate_rows
+                if int(row["seq"]) not in needed_at_start
+            ]
+            target_pairs = [
+                (int(row["seq"]), int(row["body_size"])) for row in target_rows
+            ]
+            target_count = len(target_pairs)
+            target_bytes = sum(size for _, size in target_pairs)
+
+            self.store.insert_cleanup_round(
+                conn,
+                round_id=round_id,
+                high_water_seq=high_water,
+                created_at=now,
+                meter=meter,
             )
+            # Persist the frozen target set as fixed-width integer rows.  This
+            # is the only per-candidate round-start write, and each row carries
+            # no body bytes, so the write bound stays independent of candidate
+            # body size/count beyond a constant integer cost per target.
+            self.store.insert_cleanup_round_targets(
+                conn, round_id=round_id, targets=target_pairs
+            )
+            for row in sub_rows:
+                self.store.insert_cleanup_round_snapshot(
+                    conn,
+                    round_id=round_id,
+                    subscription_id=str(row["id"]),
+                    ack_position=int(row["ack_position"]),
+                    created_seq=int(row["created_seq"]),
+                )
+            stored_round = self.store.get_cleanup_round(conn, round_id)
 
-        self._bump_stat("cleanup_deleted_bodies", deleted_count)
-        self._bump_stat("cleanup_deleted_bytes", deleted_bytes)
-        return {"deleted_bodies": deleted_count, "deleted_bytes": deleted_bytes}
+        result = self._round_progress(self.store.read_conn(), stored_round)
+        result.update(
+            {
+                "change": "round_created",
+                "logical_write_bytes": meter.total_bytes,
+                "write_accounting": meter.as_dict(),
+                "snapshot_subscription_count": len(sub_rows),
+            }
+        )
+        return result
 
-    def cleanup(
+    def get_cleanup_round(self, round_id: str) -> dict[str, Any]:
+        if not isinstance(round_id, str) or not round_id.strip():
+            raise NotFoundError("cleanup round id is required", code="cleanup_round_not_found")
+        round_id = round_id.strip()
+        conn = self.store.read_conn()
+        try:
+            row = self.store.get_cleanup_round(conn, round_id)
+            if row is None:
+                raise NotFoundError(
+                    f"cleanup round {round_id!r} not found",
+                    code="cleanup_round_not_found",
+                )
+            return self._round_progress(conn, row)
+        finally:
+            conn.close()
+
+    def list_cleanup_rounds(self) -> list[dict[str, Any]]:
+        conn = self.store.read_conn()
+        try:
+            rows = self.store.list_cleanup_rounds(conn)
+            return [self._round_progress(conn, row) for row in rows]
+        finally:
+            conn.close()
+
+    def _run_cleanup_batch(
+        self, conn: sqlite3.Connection, round_row: sqlite3.Row, batch_size: int
+    ) -> tuple[dict[str, Any], sqlite3.Row]:
+        round_id = round_row["id"]
+        cursor = int(round_row["cursor_seq"])
+        high_water = int(round_row["target_high_water_seq"])
+        batch_size = max(1, int(batch_size))
+
+        # Deterministic target set (re-derived from durable round-start state),
+        # walked forward from the persisted cursor.  Only targets beyond the
+        # cursor remain to be processed.
+        pending_targets = [
+            row
+            for row in self._round_target_rows(conn, round_row)
+            if int(row["seq"]) > cursor
+        ]
+        if not pending_targets:
+            now = utc_now_iso()
+            self.store.update_cleanup_round_progress(
+                conn,
+                round_id=round_id,
+                cursor_seq=max(cursor, high_water),
+                added_deleted_count=0,
+                added_deleted_bytes=0,
+                updated_at=now,
+                completed_at=now,
+                status="completed",
+            )
+            refreshed = self.store.get_cleanup_round(conn, round_id)
+            return {"deleted_bodies": 0, "deleted_bytes": 0}, refreshed
+
+        batch_targets = pending_targets[:batch_size]
+        new_cursor = int(batch_targets[-1]["seq"])
+
+        # Re-read current body state inside the same write transaction.  A body
+        # this round still owns is deleted; one another round already removed is
+        # counted as other-round-deleted and never re-counted.
+        placeholders = ",".join("?" for _ in batch_targets)
+        current_rows = conn.execute(
+            f"""
+            SELECT seq, body_size, body_deleted, body
+              FROM events
+             WHERE seq IN ({placeholders})
+            """,
+            tuple(int(row["seq"]) for row in batch_targets),
+        ).fetchall()
+        current_by_seq = {int(row["seq"]): row for row in current_rows}
+        still_stored = [
+            current_by_seq[int(row["seq"])]
+            for row in batch_targets
+            if int(row["seq"]) in current_by_seq
+            and int(current_by_seq[int(row["seq"])]["body_deleted"]) == 0
+            and current_by_seq[int(row["seq"])]["body"] is not None
+        ]
+        reclaimed_at = utc_now_iso()
+        actual_seqs = [int(row["seq"]) for row in still_stored]
+        deleted_bytes = sum(int(row["body_size"]) for row in still_stored)
+        deleted_count = self.store.reclaim_event_bodies(
+            conn, seq_list=actual_seqs, reclaimed_at=reclaimed_at
+        )
+
+        reached_end = len(pending_targets) <= batch_size
+        now = utc_now_iso()
+        self.store.update_cleanup_round_progress(
+            conn,
+            round_id=round_id,
+            cursor_seq=new_cursor,
+            added_deleted_count=deleted_count,
+            added_deleted_bytes=deleted_bytes,
+            updated_at=now,
+            completed_at=now if reached_end else None,
+            status="completed" if reached_end else "active",
+        )
+        refreshed = self.store.get_cleanup_round(conn, round_id)
+        return (
+            {"deleted_bodies": deleted_count, "deleted_bytes": deleted_bytes},
+            refreshed,
+        )
+
+    def run_cleanup_round(
         self,
         *,
-        dry_run: bool = False,
+        round_id: str | None = None,
         batch_size: int = 200,
         max_batches: int = 0,
         batch_delay_seconds: float = 0.0,
@@ -883,35 +1119,88 @@ class Broker:
             raise BrokerError("max_batches must be >= 0", code="invalid_cleanup")
         delay = max(0.0, min(delay, 5.0))
 
+        created = False
+        if round_id is None:
+            round_id = self.create_cleanup_round()["round_id"]
+            created = True
+
+        conn = self.store.read_conn()
+        try:
+            round_row = self.store.get_cleanup_round(conn, round_id)
+        finally:
+            conn.close()
+        if round_row is None:
+            raise NotFoundError(
+                f"cleanup round {round_id!r} not found", code="cleanup_round_not_found"
+            )
+
+        call_deleted = 0
+        call_deleted_bytes = 0
+        batches_this_call = 0
+        while round_row["status"] == "active":
+            if max_batches and batches_this_call >= max_batches:
+                break
+            # Each batch is its own short, independently committed transaction
+            # so independent clients can publish and ack between batches.
+            with self.write_transaction() as write_conn:
+                batch, round_row = self._run_cleanup_batch(
+                    write_conn, round_row, batch_size
+                )
+            call_deleted += batch["deleted_bodies"]
+            call_deleted_bytes += batch["deleted_bytes"]
+            batches_this_call += 1
+            self._bump_stat("cleanup_deleted_bodies", batch["deleted_bodies"])
+            self._bump_stat("cleanup_deleted_bytes", batch["deleted_bytes"])
+            if round_row["status"] == "active" and delay:
+                time.sleep(delay)
+
+        progress = self.get_cleanup_round(round_id)
+        report = self.cleanup_report()
+        progress.update(
+            {
+                "dry_run": False,
+                "round_created": created,
+                "batches": int(round_row["batches_run"]),
+                "batches_this_call": batches_this_call,
+                "batch_size": batch_size,
+                "max_batches": max_batches,
+                # Backward-compatible aliases: cumulative deletes by this round.
+                "deleted_bodies": progress["round_deleted_count"],
+                "deleted_bytes": progress["round_deleted_bytes"],
+                "deleted_bodies_this_call": call_deleted,
+                "deleted_bytes_this_call": call_deleted_bytes,
+            }
+        )
+        progress.update(
+            {
+                "reclaimable_remaining": report["reclaimable_remaining"],
+                "reclaimable_remaining_bytes": report["reclaimable_remaining_bytes"],
+                "retained_needed_bodies": report["retained_needed_bodies"],
+                "retained_needed_bytes": report["retained_needed_bytes"],
+                "stored_bodies": report["stored_bodies"],
+                "stored_body_bytes": report["stored_body_bytes"],
+                "deleted_bodies_total": report["deleted_bodies_total"],
+            }
+        )
+        return progress
+
+    def cleanup(
+        self,
+        *,
+        dry_run: bool = False,
+        batch_size: int = 200,
+        max_batches: int = 0,
+        batch_delay_seconds: float = 0.0,
+        round_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Backward-compatible entry point backed by the round machinery."""
         if dry_run:
             report = self.cleanup_report()
             report.update({"dry_run": True, "deleted_bodies": 0, "deleted_bytes": 0, "batches": 0})
             return report
-
-        deleted_bodies = 0
-        deleted_bytes = 0
-        batches = 0
-        while True:
-            if max_batches and batches >= max_batches:
-                break
-            batch = self._delete_reclaim_batch(batch_size)
-            if batch["deleted_bodies"] == 0:
-                break
-            batches += 1
-            deleted_bodies += batch["deleted_bodies"]
-            deleted_bytes += batch["deleted_bytes"]
-            if delay:
-                time.sleep(delay)
-
-        report = self.cleanup_report()
-        report.update(
-            {
-                "dry_run": False,
-                "batches": batches,
-                "deleted_bodies": deleted_bodies,
-                "deleted_bytes": deleted_bytes,
-                "batch_size": batch_size,
-                "max_batches": max_batches,
-            }
+        return self.run_cleanup_round(
+            round_id=round_id,
+            batch_size=batch_size,
+            max_batches=max_batches,
+            batch_delay_seconds=batch_delay_seconds,
         )
-        return report

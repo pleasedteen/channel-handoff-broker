@@ -7,9 +7,10 @@ Run from the project root:
 
 The script starts two real HTTP broker subprocesses on ephemeral local ports,
 exercises concurrent simulated publishing, strict ack/order semantics, scope
-handoff markers, process restart recovery, incremental body cleanup, and the
-subscription-independent write-byte bound.  It uses only the Python standard
-library.
+handoff markers, process restart recovery, round-based body cleanup (frozen
+targets, overlapping rounds, stop/restart resumption, concurrent publish/ack),
+and the subscription-independent publish and candidate-body-independent
+round-start write-byte bounds.  It uses only the Python standard library.
 """
 
 from __future__ import annotations
@@ -153,6 +154,27 @@ def drain_subscription(client: BrokerClient, sub_id: str, max_items: int = 2000)
             raise RuntimeError(f"ack failed for {delivery['delivery_id']}: {ack}")
         items.append(delivery)
     raise RuntimeError(f"subscription {sub_id} exceeded max_items={max_items}")
+
+
+def drain_inproc(broker: Broker, sub_id: str, max_items: int = 2000) -> list[dict[str, Any]]:
+    """Drain a subscription directly against an in-process broker."""
+    items: list[dict[str, Any]] = []
+    for _ in range(max_items):
+        response = broker.next_delivery(sub_id, wait_seconds=0.0)
+        delivery = response.get("delivery")
+        if delivery is None:
+            return items
+        broker.acknowledge(sub_id, delivery["delivery_id"])
+        items.append(delivery)
+    raise RuntimeError(f"subscription {sub_id} exceeded max_items={max_items}")
+
+
+def count_db_in(db_path: Path, sql: str, params: tuple[Any, ...] = ()) -> int:
+    conn = sqlite3.connect(str(db_path), timeout=10)
+    try:
+        return int(conn.execute(sql, params).fetchone()[0])
+    finally:
+        conn.close()
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -468,37 +490,7 @@ def run_tests(report: Report, runtime_dir: Path, main_server: ServerProcess, cle
     )
 
     # ------------------------------------------------------------------ 4
-    report.section("4. 本地清理：部分回收后独立客户端仍可发布和确认，离线正文保留")
-    clean_client = BrokerClient(clean_server.base_url, timeout=20.0)
-
-    done_sub = clean_client.create_subscription(name="clean-done", scope={"channels": ["recycle"]})
-    done_id = done_sub["subscription_id"]
-    fixed_recycle_body = "R" * 256
-    for index in range(8):
-        clean_client.publish("recycle", fixed_recycle_body, event_id=f"recycle-{index:02d}")
-    done_items = drain_subscription(clean_client, done_id)
-    report.check(len(done_items) == 9, "done subscription processed marker + 8 events", len(done_items))
-
-    offline_sub = clean_client.create_subscription(name="clean-offline", scope={"channels": ["offline"]})
-    offline_id = offline_sub["subscription_id"]
-    offline_bodies = [f"OFFLINE-{index}-" + ("O" * 64) for index in range(3)]
-    for index, body in enumerate(offline_bodies):
-        clean_client.publish("offline", body, event_id=f"offline-{index:02d}")
-
-    before_cleanup = clean_client.cleanup_report()
-    report.check(before_cleanup["reclaimable_remaining"] >= 8,
-                 "drained recycle bodies are reclaimable", before_cleanup)
-    report.check(before_cleanup["retained_needed_bodies"] >= 3,
-                 "offline subscription still needs its bodies", before_cleanup)
-
-    partial = clean_client.cleanup(batch_size=3, max_batches=1)
-    report.check(
-        partial["deleted_bodies"] == 3
-        and partial["batches"] == 1
-        and partial["reclaimable_remaining"] == 5,
-        "a partial cleanup round deletes some bodies and leaves recyclable bodies",
-        partial,
-    )
+    report.section("4. 按轮清理：目标冻结、两轮重叠、停机恢复、并发发布确认、启动写入上界")
 
     def count_db(sql: str, params: tuple[Any, ...] = ()) -> int:
         conn = sqlite3.connect(str(clean_server.db_path), timeout=10)
@@ -507,26 +499,249 @@ def run_tests(report: Report, runtime_dir: Path, main_server: ServerProcess, cle
         finally:
             conn.close()
 
-    deleted_recycle = count_db(
-        "SELECT COUNT(*) FROM events WHERE channel = 'recycle' AND body_deleted = 1"
-    )
-    stored_recycle = count_db(
-        "SELECT COUNT(*) FROM events WHERE channel = 'recycle' AND body_deleted = 0 AND body IS NOT NULL"
-    )
-    stored_offline = count_db(
-        "SELECT COUNT(*) FROM events WHERE channel = 'offline' AND body_deleted = 0 AND body IS NOT NULL"
-    )
-    report.check(deleted_recycle == 3 and stored_recycle == 5 and stored_offline == 3,
-                 "SQLite state shows partial deletion and untouched offline bodies",
-                 {"deleted_recycle": deleted_recycle, "stored_recycle": stored_recycle,
-                  "stored_offline": stored_offline})
+    # ---- 4a. round start freezes the target set; three-way counts ----------
+    round_db = runtime_dir / "rounds.db"
+    round_broker = Broker(str(round_db))
+    try:
+        round_broker.create_subscription(name="r-done", scope={"channels": ["recycle"]})
+        round_broker.create_subscription(name="r-offline", scope={"channels": ["offline"]})
+        fixed_recycle_body = "R" * 256
+        for index in range(8):
+            round_broker.publish_event("recycle", fixed_recycle_body, event_id=f"recycle-{index:02d}")
+        offline_bodies = ["OFFLINE-" + ("O" * 64) for _ in range(3)]
+        for index, body in enumerate(offline_bodies):
+            round_broker.publish_event("offline", body, event_id=f"offline-{index:02d}")
+        # drain the recycle subscription so those bodies become reclaimable
+        done = round_broker.get_subscription_by_name("r-done")
+        drain_inproc(round_broker, done["subscription_id"])
 
+        created = round_broker.create_cleanup_round()
+        round_id = created["round_id"]
+        report.check(
+            created["target_count"] == 8
+            and created["target_bytes"] == 8 * len(fixed_recycle_body.encode("utf-8"))
+            and created["pending_count"] == 8
+            and created["round_deleted_count"] == 0
+            and created["other_round_deleted_count"] == 0,
+            "round freezes 8 reclaimable targets with byte totals; offline bodies excluded",
+            created,
+        )
+
+        # An event published after the round started is outside the fixed scope.
+        late = round_broker.publish_event("recycle", "AFTER_ROUND_START", event_id="recycle-late")
+        progress_after_late = round_broker.get_cleanup_round(round_id)
+        report.check(
+            progress_after_late["target_count"] == 8
+            and progress_after_late["pending_count"] == 8,
+            "events committed after round start never join the frozen target set",
+            progress_after_late,
+        )
+
+        first_batch = round_broker.run_cleanup_round(round_id=round_id, batch_size=3, max_batches=1)
+        report.check(
+            first_batch["status"] == "active"
+            and first_batch["round_deleted_count"] == 3
+            and first_batch["round_deleted_bytes"] == 3 * 256
+            and first_batch["pending_count"] == 5
+            and first_batch["pending_bytes"] == 5 * 256
+            and first_batch["other_round_deleted_count"] == 0
+            and first_batch["batches_this_call"] == 1,
+            "first batch reports this-round deletes and remaining pending counts/bytes",
+            first_batch,
+        )
+        report.check(
+            first_batch["partition_consistent"]
+            and first_batch["round_deleted_count"]
+            + first_batch["other_round_deleted_count"]
+            + first_batch["pending_count"] == first_batch["target_count"],
+            "deleted + other-round + pending partition the fixed target set",
+        )
+
+        # ---- 4b. two overlapping rounds: bodies another round removed first ----
+        second = round_broker.create_cleanup_round()
+        second_id = second["round_id"]
+        report.check(
+            second["target_count"] == 5,
+            "a later round only sees the five bodies still stored (three already removed)",
+            second,
+        )
+        second_done = round_broker.run_cleanup_round(round_id=second_id, batch_size=10)
+        report.check(
+            second_done["status"] == "completed"
+            and second_done["round_deleted_count"] == 5
+            and second_done["other_round_deleted_count"] == 0,
+            "second round deletes the five bodies still present at its start",
+            second_done,
+        )
+
+        first_resumed = round_broker.run_cleanup_round(round_id=round_id, batch_size=10)
+        report.check(
+            first_resumed["status"] == "completed"
+            and first_resumed["round_deleted_count"] == 3
+            and first_resumed["round_deleted_bytes"] == 3 * 256
+            and first_resumed["other_round_deleted_count"] == 5
+            and first_resumed["other_round_deleted_bytes"] == 5 * 256
+            and first_resumed["pending_count"] == 0,
+            "resumed first round counts the other five as deleted-by-other-round, never re-deletes",
+            first_resumed,
+        )
+        report.check(
+            first_resumed["partition_consistent"],
+            "overlapping round final counts still partition consistently",
+            first_resumed,
+        )
+        report.check(
+            round_broker.stats()["cleanup_deleted_bodies"] == 8,
+            "actual physical deletions are 8, not the sum across overlapping rounds",
+            round_broker.stats(),
+        )
+
+        # Offline bodies and event metadata survive; only bodies are nulled.
+        report.check(
+            count_db_in(round_db, "SELECT COUNT(*) FROM events WHERE channel='offline' AND body_deleted=1") == 0,
+            "offline-needed bodies are retained across both rounds",
+        )
+        report.check(
+            count_db_in(round_db, "SELECT COUNT(*) FROM events") == 12
+            and count_db_in(round_db, "SELECT COUNT(*) FROM events WHERE body_deleted=1") == 8,
+            "event rows and metadata remain; only reclaimable bodies are removed",
+        )
+        late_stored = round_broker.store.read_conn().execute(
+            "SELECT body_deleted FROM events WHERE event_id = 'recycle-late'"
+        ).fetchone()[0]
+        report.check(late_stored == 0, "post-round-start event body is untouched", late_stored)
+
+        # ---- 4c. round-start write bound is independent of candidate count ----
+        def round_start_write_bytes(candidate_count: int, body_size: int) -> tuple[int, int, dict[str, Any]]:
+            probe_db = runtime_dir / f"round-bound-{candidate_count}-{body_size}.db"
+            probe = Broker(str(probe_db))
+            try:
+                probe.create_subscription(name="b-sub", scope={"channels": ["keep"]})
+                probe.publish_event("keep", "K", event_id="keep-1")
+                for index in range(candidate_count):
+                    probe.publish_event(
+                        "recycle", "Z" * body_size, event_id=f"bc-{index:04d}"
+                    )
+                info = probe.create_cleanup_round()
+                return (
+                    int(info["logical_write_bytes"]),
+                    int(info["target_count"]),
+                    info["write_accounting"]["field_bytes_breakdown"],
+                )
+            finally:
+                probe.close()
+
+        round_start_bytes: dict[int, int] = {}
+        for candidate_count in (1, 64, 256):
+            write_bytes, target_count, breakdown = round_start_write_bytes(candidate_count, 128)
+            round_start_bytes[candidate_count] = write_bytes
+            report.check(
+                target_count == candidate_count,
+                f"bound setup: round sees {candidate_count} frozen candidates",
+                target_count,
+            )
+            report.check(
+                all(not key.startswith("events.") for key in breakdown),
+                f"round start never writes event body fields at N={candidate_count}",
+                sorted(breakdown),
+            )
+        print(f"    round-start logical_write_bytes by candidate count: {round_start_bytes}")
+        # The per-target cost is a fixed integer pair (seq + body_size),
+        # independent of how large each body is.  Hence total round-start bytes
+        # grow linearly in the number of targets with a small, body-size-
+        # independent per-target slope (no body bytes are ever copied).
+        per_target_64 = (round_start_bytes[64] - round_start_bytes[1]) / 63
+        per_target_256 = (round_start_bytes[256] - round_start_bytes[64]) / 192
+        print(f"    marginal round-start bytes/target: {per_target_64:.3f}, {per_target_256:.3f}")
+        report.check(
+            per_target_64 <= 8 and per_target_256 <= 8,
+            "round-start per-candidate cost is a small constant independent of body size",
+            {"slope_1_64": per_target_64, "slope_64_256": per_target_256},
+        )
+        # Doubling every body 32x while keeping the target count fixed must not
+        # change round-start write bytes (no body payload is written).
+        fixed_n: dict[int, int] = {}
+        for body_size in (128, 4096):
+            fixed_n[body_size], fixed_targets, _ = round_start_write_bytes(32, body_size)
+            report.check(fixed_targets == 32, "fixed-N probe freezes 32 targets", fixed_targets)
+        print(f"    fixed 32 targets, body 128B vs 4096B round-start bytes: {fixed_n}")
+        report.check(
+            fixed_n[128] == fixed_n[4096],
+            "with the same target count, round-start write bytes are identical for 128B and 4096B bodies",
+            fixed_n,
+        )
+    finally:
+        round_broker.close()
+
+    # ---- 4d. batch commit -> stop -> restart resumes the same round --------
+    clean_client = BrokerClient(clean_server.base_url, timeout=20.0)
+    clean_client.create_subscription(name="clean-done", scope={"channels": ["recycle"]})
+    for index in range(8):
+        clean_client.publish("recycle", fixed_recycle_body, event_id=f"http-recycle-{index:02d}")
+    http_done = clean_client.get_subscription_by_name("clean-done")
+    drain_subscription(clean_client, http_done["subscription_id"])
+    offline_sub = clean_client.create_subscription(name="clean-offline", scope={"channels": ["offline"]})
+    offline_id = offline_sub["subscription_id"]
+    http_offline_bodies = [f"OFFLINE-{index}-" + ("O" * 64) for index in range(3)]
+    for index, body in enumerate(http_offline_bodies):
+        clean_client.publish("offline", body, event_id=f"http-offline-{index:02d}")
+
+    http_round = clean_client.create_cleanup_round()
+    http_round_id = http_round["round_id"]
+    report.check(
+        http_round["target_count"] == 8 and http_round["pending_count"] == 8,
+        "HTTP round freezes the eight drained recycle bodies",
+        http_round,
+    )
+    stopped_batch = clean_client.run_cleanup_round(http_round_id, batch_size=3, max_batches=1)
+    report.check(
+        stopped_batch["round_deleted_count"] == 3 and stopped_batch["status"] == "active",
+        "one batch commits then the round remains active for a stop/restart",
+        stopped_batch,
+    )
+
+    clean_server.restart()
+    restarted_client = BrokerClient(clean_server.base_url, timeout=20.0)
+    resumed_progress = restarted_client.get_cleanup_round(http_round_id)
+    report.check(
+        resumed_progress["status"] == "active"
+        and resumed_progress["round_deleted_count"] == 3
+        and resumed_progress["pending_count"] == 5
+        and resumed_progress["target_count"] == 8,
+        "after broker restart the same round and its cursor are still queryable",
+        resumed_progress,
+    )
+    resumed = restarted_client.run_cleanup_round(http_round_id, batch_size=3)
+    report.check(
+        resumed["status"] == "completed"
+        and resumed["round_deleted_count"] == 8
+        and resumed["round_deleted_bytes"] == 8 * 256
+        and resumed["other_round_deleted_count"] == 0
+        and resumed["pending_count"] == 0
+        and resumed["batches"] == 3,
+        "restart resumes the original round and committed deletes are not re-counted",
+        resumed,
+    )
+    # Continuing a completed round is idempotent and adds no deletions.
+    again = restarted_client.run_cleanup_round(http_round_id, batch_size=3)
+    report.check(
+        again["status"] == "completed" and again["round_deleted_count"] == 8 and again["pending_count"] == 0,
+        "re-running a completed round changes nothing",
+        again,
+    )
+    report.check(
+        count_db("SELECT COUNT(*) FROM events WHERE channel='offline' AND body_deleted=1") == 0,
+        "restarted cleanup still retains every offline-needed body",
+    )
+
+    # ---- 4e. independent publish/ack while batch cleanup runs ---------------
     background_result: dict[str, Any] = {}
 
     def background_cleanup() -> None:
         try:
-            background_result["report"] = clean_client.cleanup(
-                batch_size=1, max_batches=100, batch_delay_seconds=0.1
+            bg_round = restarted_client.create_cleanup_round()
+            background_result["report"] = restarted_client.run_cleanup_round(
+                bg_round["round_id"], batch_size=1, max_batches=100, batch_delay_seconds=0.1
             )
         except Exception as exc:  # noqa: BLE001
             background_result["error"] = repr(exc)
@@ -550,34 +765,30 @@ def run_tests(report: Report, runtime_dir: Path, main_server: ServerProcess, cle
     report.check(
         independent_event["body"] == "INDEPENDENT_CLIENT_DURING_CLEANUP"
         and independent_ack["ack_position"] == 2,
-        "an independent client can publish and strictly acknowledge while cleanup is pending/running",
+        "an independent client can publish and strictly acknowledge while cleanup batches commit",
         {"publish_seq": independent_pub["commit_seq"], "ack": independent_ack},
     )
 
     cleanup_thread.join(timeout=20)
-    report.check(not cleanup_thread.is_alive(), "background incremental cleanup finished")
+    report.check(not cleanup_thread.is_alive(), "background round-based cleanup finished")
     report.check("error" not in background_result, "background cleanup did not fail", background_result)
 
-    final_cleanup = clean_client.cleanup()
-    final_report = clean_client.cleanup_report()
-    print(f"    partial cleanup: {json.dumps(partial, ensure_ascii=False, sort_keys=True)}")
-    print(f"    final cleanup:   {json.dumps(final_cleanup, ensure_ascii=False, sort_keys=True)}")
+    final_report = restarted_client.cleanup_report()
+    print(f"    resumed round: {json.dumps(resumed, ensure_ascii=False, sort_keys=True)}")
+    print(f"    final report:  {json.dumps(final_report, ensure_ascii=False, sort_keys=True)}")
     report.check(final_report["retained_needed_bodies"] >= 3,
-                 "final cleanup still retains every offline-needed body", final_report)
-    report.check(count_db(
-        "SELECT COUNT(*) FROM events WHERE channel = 'offline' AND body_deleted = 1"
-    ) == 0, "no offline body was deleted")
+                 "final report still retains every offline-needed body", final_report)
 
-    offline_marker = clean_client.next_delivery(offline_id, wait_seconds=0.0)["delivery"]
+    offline_marker = restarted_client.next_delivery(offline_id, wait_seconds=0.0)["delivery"]
     report.check(offline_marker["kind"] == "marker", "offline subscriber first receives its marker")
-    clean_client.ack(offline_id, offline_marker["delivery_id"])
-    offline_first = clean_client.next_delivery(offline_id, wait_seconds=0.0)["delivery"]
+    restarted_client.ack(offline_id, offline_marker["delivery_id"])
+    offline_first = restarted_client.next_delivery(offline_id, wait_seconds=0.0)["delivery"]
     report.check(
-        offline_first["event_id"] == "offline-00" and offline_first["body"] == offline_bodies[0],
-        "offline subscription can still read a retained body after cleanup",
+        offline_first["event_id"] == "http-offline-00" and offline_first["body"] == http_offline_bodies[0],
+        "offline subscription can still read a retained body after rounds and restart",
         offline_first,
     )
-    clean_client.ack(offline_id, offline_first["delivery_id"])
+    restarted_client.ack(offline_id, offline_first["delivery_id"])
 
     # ------------------------------------------------------------------ 5
     report.section("5. 固定正文下，发布逻辑写字节上界与匹配订阅数无关")

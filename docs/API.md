@@ -250,53 +250,128 @@ curl -sS -X POST http://127.0.0.1:18080/v1/subscriptions/sub_.../ack \
 订阅者重连、worker 重启或代理重启后，`ack_position` 从 SQLite 恢复；下一次
 `/next` 仍返回首个未确认项。
 
-## 6. 本地正文清理
+## 6. 本地正文清理（按轮）
 
-### `POST /v1/admin/cleanup`
+清理以**轮（round）**为单位推进。每一轮在创建的瞬间冻结自己的目标集合，之后
+按批次推进，代理重启后仍可查到并继续同一轮。
 
-删除所有订阅的待处理流都不再需要的事件正文。判断时会展开每个订阅的历史范围
-标记和提交顺序，只保留满足以下条件之一的正文：
+### 目标集合的冻结规则
 
-- 属于某个订阅中 `position > ack_position` 的未确认/待领取事件；
-- 即使用户从未连接的离线订阅，其完整待处理流中的事件正文也会保留。
+`POST /v1/admin/cleanup/rounds` 创建一轮。轮创建事务会：
 
-请求示例：
+1. 读取当前全局 `commit_seq` 作为高水位 `target_high_water_seq`；
+2. 快照当时每个订阅的 `ack_position`；
+3. 仅把**此刻已可回收**（所有订阅的待处理流都不再需要）**且正文仍在库**
+   （`body_deleted=0` 且 `body IS NOT NULL`）、且 `seq <= 高水位` 的事件纳入目标。
+
+因此：
+
+- 轮创建之后新提交的事件，即使可回收，也不属于这一轮（目标范围照旧，只处理
+  启动时已存在的候选）；
+- 判断会展开每个订阅的历史范围标记和提交顺序，离线（从未连接）订阅待处理流
+  中的正文同样保留；
+- 冻结后的目标集合持久化在 SQLite 中，不随后续确认、删除或重启而变化。
+
+### 按批次推进与三类计数
+
+`POST /v1/admin/cleanup` 在一个已创建的轮上跑批次（不带 `round_id` 时会自动
+创建一轮并跑完）。每个批次是独立短事务，提交后即可停机；批次之间其他客户端
+照常发布和确认。
+
+每个轮的进度把固定目标集合分成互不重叠的三部分，并同时给出条数和正文字节数：
+
+- `round_deleted_count` / `round_deleted_bytes`：本轮自己删掉的；
+- `other_round_deleted_count` / `other_round_deleted_bytes`：目标里已扫描、但
+  正文被另一轮先删掉的（本轮不重计、不重复删除）；
+- `pending_count` / `pending_bytes`：还待处理的。
+
+另有 `target_count` / `target_bytes` 为目标总量，
+`partition_consistent=true` 表示三类计数之和恰好等于目标总量。
+
+请求示例（继续指定轮，每批最多 100 条，本轮最多跑 3 批）：
 
 ```json
-{"dry_run": false, "batch_size": 200, "max_batches": 0, "batch_delay_seconds": 0}
+{
+  "round_id": "rnd_...",
+  "batch_size": 100,
+  "max_batches": 3,
+  "batch_delay_seconds": 0
+}
 ```
 
-- `batch_size`：每个短事务最多删除的正文数；
-- `max_batches=0`：持续批处理直到没有可回收正文；
-- `max_batches=1, batch_size=3`：只完成一轮中的一个小批，便于制造“已删一部分、
-  仍有待回收正文”的状态；
+- `batch_size`：每个短事务最多处理的目标正文数；
+- `max_batches=0`：持续批处理直到该轮目标全部处理完；
+- `max_batches=1, batch_size=3`：只跑一个小批，制造“已提交一批、轮仍 active”
+  的状态，便于停机/重启后续跑；
 - 每个批次独立提交，批次之间发布和确认请求可以正常完成。
 
 响应示例：
 
 ```json
 {
-  "dry_run": false,
-  "batches": 3,
-  "deleted_bodies": 600,
-  "deleted_bytes": 128000,
-  "reclaimable_remaining": 0,
-  "retained_needed_bodies": 12,
-  "retained_needed_bytes": 4096
+  "round_id": "rnd_...",
+  "status": "active",
+  "target_high_water_seq": 21,
+  "cursor_seq": 12,
+  "target_count": 8,
+  "target_bytes": 2048,
+  "round_deleted_count": 3,
+  "round_deleted_bytes": 768,
+  "other_round_deleted_count": 0,
+  "other_round_deleted_bytes": 0,
+  "pending_count": 5,
+  "pending_bytes": 1280,
+  "batches": 1,
+  "partition_consistent": true,
+  "retained_needed_bodies": 3
 }
 ```
 
-`GET /v1/admin/cleanup` 返回当前清理报告，不执行删除。
+### 停机与重启续跑
+
+轮状态（高水位、游标 `cursor_seq`、累计删除计数、目标集合、订阅快照）全部在
+SQLite 中。代理在批次提交后停机，重启后用同一个 `round_id` 调用
+`POST /v1/admin/cleanup` 即可继续原轮；已提交的删除不会被重新计数。对已完成的
+轮再次调用是幂等的，不会再删除任何正文。
+
+### 查询轮进度
+
+```bash
+# 列出所有轮
+curl -sS http://127.0.0.1:18080/v1/admin/cleanup/rounds
+
+# 查询单轮进度（三类计数与字节数）
+curl -sS http://127.0.0.1:18080/v1/admin/cleanup/rounds/rnd_...
+```
+
+`GET /v1/admin/cleanup` 仍返回全局清理报告（不执行删除），并额外给出
+`active_rounds`。
 
 命令行：
 
 ```bash
+# 预览当前全局可回收情况（不创建轮、不删除）
 python3 -m broker.cli cleanup --url http://127.0.0.1:18080 --dry-run
-python3 -m broker.cli cleanup --batch-size 100
+
+# 创建一轮并跑一个小批（轮 id 打到 stderr，JSON 结果在 stdout）
+python3 -m broker.cli cleanup --create-round --batch-size 3 --max-batches 1
+
+# 继续已有轮直到完成
+python3 -m broker.cli cleanup --round-id rnd_... --batch-size 100
+
+# 查看轮进度（不带 --round-id 列出全部轮）
+python3 -m broker.cli cleanup-round --round-id rnd_...
 ```
 
+### 轮启动写入量上界
+
+轮创建事务只写：一行轮元数据、每个现存订阅一行 ack 快照，以及每个目标一行
+**定宽整数**（事件 `seq` 与轮启动时记录的 `body_size`，不含正文本身）。因此
+轮启动的逻辑写入量与候选**正文大小无关**：目标数相同时，128 字节正文与
+4096 字节正文的轮启动写入字节数完全相同；每个目标只是一个固定整数开销。
+
 清理只把 `events.body` 置为 `NULL` 并设置 `body_deleted=1`、
-`body_reclaimed_at`；事件元数据和提交序号保留。
+`body_reclaimed_at`；事件元数据和提交序号保留，交付顺序与确认游标不受影响。
 
 ## 7. 错误格式
 

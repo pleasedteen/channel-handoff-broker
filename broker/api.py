@@ -107,6 +107,10 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(200, self.broker.cleanup_report())
                 return
 
+            if path == "/v1/admin/cleanup/rounds":
+                self._send_json(200, {"rounds": self.broker.list_cleanup_rounds()})
+                return
+
             if path == "/v1/admin/metrics":
                 health = self.broker.health()
                 self._send_json(
@@ -116,6 +120,17 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
                 return
 
             parts = [part for part in path.split("/") if part]
+            # /v1/admin/cleanup/rounds/<round_id>
+            if (
+                len(parts) == 5
+                and parts[0] == "v1"
+                and parts[1] == "admin"
+                and parts[2] == "cleanup"
+                and parts[3] == "rounds"
+            ):
+                self._send_json(200, self.broker.get_cleanup_round(parts[4]))
+                return
+
             # /v1/subscriptions/by-name/<name>
             if len(parts) == 4 and parts[0] == "v1" and parts[1] == "subscriptions" and parts[2] == "by-name":
                 self._send_json(200, self.broker.get_subscription_by_name(parts[3]))
@@ -175,6 +190,11 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(201, result)
                 return
 
+            if path == "/v1/admin/cleanup/rounds":
+                # Create a round; its target set is frozen at this instant.
+                self._send_json(201, self.broker.create_cleanup_round())
+                return
+
             if path == "/v1/admin/cleanup":
                 dry_run = bool(data.get("dry_run", False))
                 result = self.broker.cleanup(
@@ -182,6 +202,7 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
                     batch_size=data.get("batch_size", 200),
                     max_batches=data.get("max_batches", 0),
                     batch_delay_seconds=data.get("batch_delay_seconds", 0.0),
+                    round_id=data.get("round_id"),
                 )
                 self._send_json(200, result)
                 return

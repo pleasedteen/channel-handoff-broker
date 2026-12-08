@@ -85,6 +85,55 @@ CREATE TABLE IF NOT EXISTS ack_log (
     UNIQUE(subscription_id, position)
 );
 CREATE INDEX IF NOT EXISTS idx_ack_log_sub ON ack_log(subscription_id, position);
+
+-- Round-based body cleanup.  A round fixes its target set at creation time:
+-- only events that were already reclaimable (needed by nobody) and still had
+-- their body stored at that instant, with seq <= target_high_water_seq, belong
+-- to the round.  Progress is a single seq cursor plus cumulative counters, so
+-- round-state writes never scale with the number of candidate bodies.
+CREATE TABLE IF NOT EXISTS cleanup_rounds (
+    id TEXT PRIMARY KEY,
+    target_high_water_seq INTEGER NOT NULL,
+    cursor_seq INTEGER NOT NULL DEFAULT 0,
+    deleted_count INTEGER NOT NULL DEFAULT 0,
+    deleted_bytes INTEGER NOT NULL DEFAULT 0,
+    batches_run INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_cleanup_rounds_status
+    ON cleanup_rounds(status, cursor_seq);
+
+-- Ack-position snapshot of every subscription existing at round creation.
+-- Its size scales with the subscription count, never with the candidate body
+-- count, keeping the round-start write bound independent of the target size.
+CREATE TABLE IF NOT EXISTS cleanup_round_subs (
+    round_id TEXT NOT NULL
+        REFERENCES cleanup_rounds(id) ON DELETE CASCADE,
+    subscription_id TEXT NOT NULL,
+    ack_position INTEGER NOT NULL,
+    created_seq INTEGER NOT NULL,
+    PRIMARY KEY (round_id, subscription_id)
+);
+CREATE INDEX IF NOT EXISTS idx_cleanup_round_subs
+    ON cleanup_round_subs(round_id, subscription_id);
+
+-- The round's frozen target set, stored as compact seq-only rows (plus the
+-- body_size captured at round start).  Each row is a fixed-width integer pair,
+-- so round-start write volume grows by a constant per candidate regardless of
+-- body size: the bound stays independent of the candidate *body* count/size.
+-- Persisting the set makes it survive deletions and restarts unchanged.
+CREATE TABLE IF NOT EXISTS cleanup_round_targets (
+    round_id TEXT NOT NULL
+        REFERENCES cleanup_rounds(id) ON DELETE CASCADE,
+    event_seq INTEGER NOT NULL,
+    body_size INTEGER NOT NULL,
+    PRIMARY KEY (round_id, event_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_cleanup_round_targets
+    ON cleanup_round_targets(round_id, event_seq);
 """
 
 
@@ -391,3 +440,142 @@ class Store:
             (reclaimed_at, *seq_list),
         )
         return cur.rowcount
+
+    # --------------------------------------------------------- cleanup rounds
+
+    def insert_cleanup_round(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        round_id: str,
+        high_water_seq: int,
+        created_at: str,
+        meter: WriteMeter | None = None,
+    ) -> None:
+        # Note: target_count/target_bytes are deliberately not stored; they are
+        # derived deterministically from the high-water seq and the round-start
+        # ack snapshots.  Keeping candidate-derived numbers out of the written
+        # row makes round-start write bytes independent of the candidate count.
+        values = {
+            "cleanup_rounds.id": round_id,
+            "cleanup_rounds.target_high_water_seq": high_water_seq,
+            "cleanup_rounds.cursor_seq": 0,
+            "cleanup_rounds.deleted_count": 0,
+            "cleanup_rounds.deleted_bytes": 0,
+            "cleanup_rounds.batches_run": 0,
+            "cleanup_rounds.status": "active",
+            "cleanup_rounds.created_at": created_at,
+            "cleanup_rounds.updated_at": created_at,
+            "cleanup_rounds.completed_at": None,
+        }
+        if meter is not None:
+            meter.add_mapping(values)
+        conn.execute(
+            """
+            INSERT INTO cleanup_rounds(
+                id, target_high_water_seq, cursor_seq, deleted_count, deleted_bytes,
+                batches_run, status, created_at, updated_at, completed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            tuple(values.values()),
+        )
+
+    def insert_cleanup_round_snapshot(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        round_id: str,
+        subscription_id: str,
+        ack_position: int,
+        created_seq: int,
+    ) -> None:
+        # Snapshot rows are part of round-start bookkeeping.  Their number is
+        # bounded by the subscription count, independent of candidate bodies.
+        conn.execute(
+            """
+            INSERT INTO cleanup_round_subs(
+                round_id, subscription_id, ack_position, created_seq
+            ) VALUES (?, ?, ?, ?)
+            """,
+            (round_id, subscription_id, ack_position, created_seq),
+        )
+
+    def get_cleanup_round(
+        self, conn: sqlite3.Connection, round_id: str
+    ) -> sqlite3.Row | None:
+        return conn.execute(
+            "SELECT * FROM cleanup_rounds WHERE id = ?", (round_id,)
+        ).fetchone()
+
+    def list_cleanup_rounds(self, conn: sqlite3.Connection) -> list[sqlite3.Row]:
+        return conn.execute(
+            "SELECT * FROM cleanup_rounds ORDER BY created_at ASC, id ASC"
+        ).fetchall()
+
+    def get_round_snapshots(
+        self, conn: sqlite3.Connection, round_id: str
+    ) -> list[sqlite3.Row]:
+        return conn.execute(
+            "SELECT * FROM cleanup_round_subs WHERE round_id = ? "
+            "ORDER BY subscription_id ASC",
+            (round_id,),
+        ).fetchall()
+
+    def insert_cleanup_round_targets(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        round_id: str,
+        targets: list[tuple[int, int]],
+    ) -> None:
+        if not targets:
+            return
+        conn.executemany(
+            "INSERT INTO cleanup_round_targets(round_id, event_seq, body_size) "
+            "VALUES (?, ?, ?)",
+            [(round_id, seq, size) for seq, size in targets],
+        )
+
+    def get_round_targets(
+        self, conn: sqlite3.Connection, round_id: str
+    ) -> list[sqlite3.Row]:
+        return conn.execute(
+            "SELECT event_seq AS seq, body_size FROM cleanup_round_targets "
+            "WHERE round_id = ? ORDER BY event_seq ASC",
+            (round_id,),
+        ).fetchall()
+
+    def update_cleanup_round_progress(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        round_id: str,
+        cursor_seq: int,
+        added_deleted_count: int,
+        added_deleted_bytes: int,
+        updated_at: str,
+        completed_at: str | None,
+        status: str,
+    ) -> None:
+        conn.execute(
+            """
+            UPDATE cleanup_rounds
+               SET cursor_seq = ?,
+                   deleted_count = deleted_count + ?,
+                   deleted_bytes = deleted_bytes + ?,
+                   batches_run = batches_run + 1,
+                   status = ?,
+                   updated_at = ?,
+                   completed_at = ?
+             WHERE id = ?
+            """,
+            (
+                cursor_seq,
+                added_deleted_count,
+                added_deleted_bytes,
+                status,
+                updated_at,
+                completed_at,
+                round_id,
+            ),
+        )
